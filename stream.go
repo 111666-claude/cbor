@@ -70,7 +70,11 @@ func (dec *Decoder) Decode(v any) error {
 
 // Skip skips to the next CBOR data item (if there is any),
 // otherwise it returns error such as io.EOF, io.ErrUnexpectedEOF, etc.
-// Skip ignores value and serialization restrictions (e.g. NaN, IndefLength).
+// Skip ignores value and serialization restrictions (e.g. NaN, IndefLength),
+// but it enforces resource limits such as DecOptions.MaxItemBytes.  Skip
+// doesn't advance if the data item is malformed, exceeds a resource limit,
+// or can't be read completely, so a subsequent call to Decode or Skip
+// returns the same error.
 func (dec *Decoder) Skip() error {
 	n, err := dec.readNext(dec.d.dm.wellformedSyntaxMode)
 	if err != nil {

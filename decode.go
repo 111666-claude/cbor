@@ -834,6 +834,29 @@ type DecOptions struct {
 	// Default is 128*1024=131072 and it can be set to [16, 2147483647]
 	MaxMapPairs int
 
+	// MaxItemBytes specifies the max encoded size, in bytes, of a single CBOR
+	// data item.  The size is measured from the item's initial byte through its
+	// last encoded byte, and includes nested containers, headers, and
+	// indefinite-length chunk headers and "break" codes.  Because the size of
+	// a container includes all of its contents, this limit also bounds each
+	// nested data item.
+	//
+	// The default is 0, which disables this limit and preserves default
+	// behavior.  A non-zero value can be set to [1, 2147483647].
+	//
+	// MaxItemBytes is a resource limit and applies to Unmarshal, UnmarshalFirst,
+	// Wellformed, Decoder.Decode, and Decoder.Skip.  When the limit is exceeded,
+	// a *MaxItemBytesError is returned.  Decoder doesn't advance to the next
+	// data item, so subsequent calls to Decode or Skip return the same error.
+	//
+	// Encoded size can't be used to bound memory use in all cases because a
+	// decoded Go value can be larger than its encoded representation.  Decoding
+	// doesn't trust declared byte-string lengths: a definite-length string is
+	// rejected as soon as its header plus declared length exceeds the limit,
+	// before its contents are read and before a buffer of that size is
+	// allocated.
+	MaxItemBytes int
+
 	// IndefLength specifies whether to allow indefinite-length CBOR items.
 	IndefLength IndefLengthMode
 
@@ -1008,6 +1031,8 @@ const (
 	defaultMaxNestedLevels = 32
 	minMaxNestedLevels     = 4
 	maxMaxNestedLevels     = 65535
+
+	maxMaxItemBytes = 2147483647
 )
 
 var defaultSimpleValues = func() *SimpleValueRegistry {
@@ -1060,6 +1085,10 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		opts.MaxMapPairs = defaultMaxMapPairs
 	} else if opts.MaxMapPairs < minMaxMapPairs || opts.MaxMapPairs > maxMaxMapPairs {
 		return nil, invalidDecOptionRangeError("MaxMapPairs", opts.MaxMapPairs, minMaxMapPairs, maxMaxMapPairs)
+	}
+
+	if opts.MaxItemBytes < 0 || opts.MaxItemBytes > maxMaxItemBytes {
+		return nil, invalidDecOptionRangeError("MaxItemBytes", opts.MaxItemBytes, 0, maxMaxItemBytes)
 	}
 
 	if !opts.ExtraReturnErrors.valid() {
@@ -1142,6 +1171,7 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		maxNestedLevels:           opts.MaxNestedLevels,
 		maxArrayElements:          opts.MaxArrayElements,
 		maxMapPairs:               opts.MaxMapPairs,
+		maxItemBytes:              opts.MaxItemBytes,
 		indefLength:               opts.IndefLength,
 		tagsMd:                    opts.TagsMd,
 		intDec:                    opts.IntDec,
@@ -1194,7 +1224,7 @@ func invalidDecOptionTypeError(option string, t reflect.Type, reason string) err
 
 // newWellformedSyntaxMode returns decMode for wellformedness syntax and
 // resource checks.  The returned decMode keeps user specified resource
-// limitations (maxNestedLevels, maxArrayElements, maxMapPairs), and
+// limitations (maxNestedLevels, maxArrayElements, maxMapPairs, maxItemBytes), and
 // sets all value and serialization limitations to allowed.
 // NOTE: newWellformedSyntaxMode returns dm parameter if dm parameter
 // doesn't have any value and serialization limitations.
@@ -1216,6 +1246,7 @@ func newWellformedSyntaxMode(dm *decMode) *decMode {
 		maxNestedLevels:  dm.maxNestedLevels,
 		maxArrayElements: dm.maxArrayElements,
 		maxMapPairs:      dm.maxMapPairs,
+		maxItemBytes:     dm.maxItemBytes,
 		// value limitations
 		nan:          NaNDecodeAllowed,
 		inf:          InfDecodeAllowed,
@@ -1260,7 +1291,7 @@ type DecMode interface {
 
 	// Wellformed checks whether data is a well-formed encoded CBOR data item and
 	// that it complies with configurable restrictions: the resource limits
-	// MaxNestedLevels, MaxArrayElements, MaxMapPairs, and other decoding
+	// MaxNestedLevels, MaxArrayElements, MaxMapPairs, MaxItemBytes, and other decoding
 	// restrictions NaN, Inf, SimpleValues, BignumTag, TagsMd, and IndefLength.
 	//
 	// If there are any remaining bytes after the CBOR data item,
@@ -1281,6 +1312,7 @@ type decMode struct {
 	maxNestedLevels           int
 	maxArrayElements          int
 	maxMapPairs               int
+	maxItemBytes              int
 	indefLength               IndefLengthMode
 	tagsMd                    TagsMode
 	intDec                    IntDecMode
@@ -1307,7 +1339,7 @@ type decMode struct {
 
 	// wellformedSyntaxMode is used for wellformedness syntax and resource limitation checks.
 	// wellformedSyntaxMode has all user configured resource limitations (maxNestedLevels,
-	// maxArrayElements, maxMapPairs) without any value and serialization limitations
+	// maxArrayElements, maxMapPairs, maxItemBytes) without any value and serialization limitations
 	// (nan, inf, indefLength, tagsMd, bignumTag, simpleValues).
 	// NOTE: wellformedSyntaxMode is set by DecOptions.decMode().  If decMode doesn't have
 	// any value and serialization limitation, decMode.wellformedSyntaxMode == decMode.
@@ -1331,6 +1363,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		MaxNestedLevels:           dm.maxNestedLevels,
 		MaxArrayElements:          dm.maxArrayElements,
 		MaxMapPairs:               dm.maxMapPairs,
+		MaxItemBytes:              dm.maxItemBytes,
 		IndefLength:               dm.indefLength,
 		TagsMd:                    dm.tagsMd,
 		IntDec:                    dm.intDec,
@@ -1423,7 +1456,7 @@ func (dm *decMode) Valid(data []byte) error {
 
 // Wellformed checks whether data is a well-formed encoded CBOR data item and
 // that it complies with configurable restrictions: the resource limits
-// MaxNestedLevels, MaxArrayElements, MaxMapPairs, and other decoding
+// MaxNestedLevels, MaxArrayElements, MaxMapPairs, MaxItemBytes, and other decoding
 // restrictions NaN, Inf, SimpleValues, BignumTag, TagsMd, and IndefLength.
 //
 // If there are any remaining bytes after the CBOR data item,
@@ -1450,6 +1483,10 @@ type decoder struct {
 	data []byte
 	off  int // next read offset in data
 	dm   *decMode
+
+	// itemStart is the offset of the top-level data item being checked by
+	// wellformed, used to enforce DecOptions.MaxItemBytes.
+	itemStart int
 
 	// expectedLaterEncodingTags stores a stack of encountered "Expected Later Encoding" tags,
 	// if any.
@@ -3253,6 +3290,7 @@ func (d *decoder) foundBreak() bool {
 func (d *decoder) reset(data []byte) {
 	d.data = data
 	d.off = 0
+	d.itemStart = 0
 	d.expectedLaterEncodingTags = d.expectedLaterEncodingTags[:0]
 }
 

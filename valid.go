@@ -55,6 +55,16 @@ func (e *MaxMapPairsError) Error() string {
 	return "cbor: exceeded max number of key-value pairs " + strconv.Itoa(e.maxMapPairs) + " for CBOR map"
 }
 
+// MaxItemBytesError indicates that a single CBOR data item's encoded size
+// exceeds DecOptions.MaxItemBytes.
+type MaxItemBytesError struct {
+	maxItemBytes int
+}
+
+func (e *MaxItemBytesError) Error() string {
+	return "cbor: exceeded max encoded size " + strconv.Itoa(e.maxItemBytes) + " bytes for a CBOR data item"
+}
+
 // IndefiniteLengthError indicates found disallowed indefinite-length items.
 type IndefiniteLengthError struct {
 	t cborType
@@ -90,13 +100,35 @@ func (d *decoder) wellformed(allowExtraData bool, checkBuiltinTags bool) error {
 	if len(d.data) == d.off {
 		return io.EOF
 	}
+	itemStart := d.off
+	d.itemStart = itemStart
 	_, err := d.wellformedInternal(0, checkBuiltinTags)
 	if err == nil {
-		if !allowExtraData && d.off != len(d.data) {
+		if itemErr := d.checkItemBytes(itemStart); itemErr != nil {
+			err = itemErr
+		} else if !allowExtraData && d.off != len(d.data) {
 			err = &ExtraneousDataError{len(d.data) - d.off, d.off}
 		}
 	}
 	return err
+}
+
+// checkItemBytes returns *MaxItemBytesError if the data item starting at
+// itemStart has consumed more than dm.maxItemBytes encoded bytes so far.
+//
+// The encoded size is the number of bytes from the item's initial byte to its
+// last encoded byte, so it includes nested containers, headers, and
+// indefinite-length chunk headers and "break" codes.  wellformedInternal calls
+// this incrementally so an oversized item is rejected as soon as its encoded
+// size is known to exceed the limit, without scanning the rest of the item.
+// d.off never runs ahead of the encoded size of the item being checked, so
+// this is also the item's final size once it has been checked completely.
+func (d *decoder) checkItemBytes(itemStart int) error {
+	// NOTE: written to be inlinable when the limit is disabled (the default).
+	if d.dm.maxItemBytes > 0 && d.off-itemStart > d.dm.maxItemBytes {
+		return &MaxItemBytesError{d.dm.maxItemBytes}
+	}
+	return nil
 }
 
 // wellformedInternal checks data's well-formedness and returns max depth and error.
@@ -109,6 +141,9 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 		if err != nil {
 			return 0, err
 		}
+	}
+	if err = d.checkItemBytes(d.itemStart); err != nil {
+		return 0, err
 	}
 
 	switch t {
@@ -124,10 +159,24 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 			// Detect integer overflow
 			return 0, errors.New("cbor: " + t.String() + " length " + strconv.FormatUint(val, 10) + " is too large, causing integer overflow")
 		}
+		// Reject an item whose encoded size exceeds MaxItemBytes before
+		// checking whether the string's contents are buffered.  d.off is before
+		// the contents, and d.itemStart is the start of the top-level item, so
+		// this doesn't trust the declared length, doesn't wait for its contents
+		// to be read, and doesn't allocate a buffer of that size.
+		if d.dm.maxItemBytes > 0 {
+			prefix := d.off - d.itemStart
+			if prefix > d.dm.maxItemBytes || valInt > d.dm.maxItemBytes-prefix {
+				return 0, &MaxItemBytesError{d.dm.maxItemBytes}
+			}
+		}
 		if len(d.data)-d.off < valInt { // valInt+off may overflow integer
 			return 0, io.ErrUnexpectedEOF
 		}
 		d.off += valInt
+		if err := d.checkItemBytes(d.itemStart); err != nil {
+			return 0, err
+		}
 
 	case cborTypeArray, cborTypeMap:
 		depth++
@@ -166,6 +215,9 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 		for range count {
 			for range valInt {
 				if d.tryWellformedSmallData() {
+					if err := d.checkItemBytes(d.itemStart); err != nil {
+						return 0, err
+					}
 					continue
 				}
 				var dpt int
@@ -176,6 +228,9 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 					maxDepth = dpt // Save max depth
 				}
 			}
+		}
+		if err = d.checkItemBytes(d.itemStart); err != nil {
+			return 0, err
 		}
 		depth = maxDepth
 
@@ -225,12 +280,22 @@ func (d *decoder) wellformedInternal(depth int, checkBuiltinTags bool) (int, err
 			if depth > d.dm.maxNestedLevels {
 				return 0, &MaxNestedLevelError{d.dm.maxNestedLevels}
 			}
+			if err = d.checkItemBytes(d.itemStart); err != nil {
+				return 0, err
+			}
 		}
 		// Check tag content.
 		if d.tryWellformedSmallData() {
+			if err = d.checkItemBytes(d.itemStart); err != nil {
+				return 0, err
+			}
 			return depth, nil
 		}
-		return d.wellformedInternal(depth, checkBuiltinTags)
+		dpt, err := d.wellformedInternal(depth, checkBuiltinTags)
+		if err == nil {
+			err = d.checkItemBytes(d.itemStart)
+		}
+		return dpt, err
 	}
 
 	return depth, nil
@@ -283,6 +348,8 @@ func (d *decoder) wellformedIndefiniteArrayOrMap(t cborType, depth int, checkBui
 			if dpt > maxDepth {
 				maxDepth = dpt
 			}
+		} else if err = d.checkItemBytes(d.itemStart); err != nil {
+			return 0, err
 		}
 		i++
 		if t == cborTypeArray {

@@ -468,6 +468,13 @@ func TestWellformedSyntaxMode(t *testing.T) {
 			wantWellformedSyntaxErr: (*MaxMapPairsError)(nil),
 		},
 		{
+			name:                    "MaxItemBytes exceeded",
+			opts:                    DecOptions{NaN: NaNDecodeForbidden, MaxItemBytes: 16},
+			data:                    makeByteStringTestItem(17),
+			wantWellformedErr:       (*MaxItemBytesError)(nil),
+			wantWellformedSyntaxErr: (*MaxItemBytesError)(nil),
+		},
+		{
 			name:              "NaN forbidden",
 			opts:              DecOptions{NaN: NaNDecodeForbidden},
 			data:              []byte{0xa1, 0x01, 0xf9, 0x7e, 0x00}, // {1: NaN}

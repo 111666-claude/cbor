@@ -708,9 +708,9 @@ The `RawMessage` type can be used to delay CBOR decoding or precompute CBOR enco
 
 ### Security Tips
 
-🔒 Use Go's `io.LimitReader` to limit size when decoding very large or indefinite size data.
+🔒 Use Go's `io.LimitReader` to limit total size when decoding very large or indefinite size data.  Use `DecOptions.MaxItemBytes` to limit the encoded size of each individual data item, including byte/text strings and nested containers.
 
-`DecOptions` can be used to adjust limits such as `MaxArrayElements`, `MaxMapPairs`, and `MaxNestedLevels`.  It can also be used to reject duplicate map keys, indefinite-length items, tags, NaN, and infinity.
+`DecOptions` can be used to adjust limits such as `MaxArrayElements`, `MaxMapPairs`, `MaxNestedLevels`, and `MaxItemBytes`.  This includes a per-data-item encoded-size budget so a single large or attacker-declared byte string can't force the streaming decoder to buffer its contents.  It can also be used to reject duplicate map keys, indefinite-length items, tags, NaN, and infinity.
 
 For custom validation beyond `DecOptions`, implement the `cbor.Unmarshaler` interface on user-defined types.
 

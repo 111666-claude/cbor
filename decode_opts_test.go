@@ -68,6 +68,16 @@ func TestDecModeInvalidOptions(t *testing.T) {
 			wantErrorMsg: "cbor: invalid MaxMapPairs 2147483648 (range is [16, 2147483647])",
 		},
 		{
+			name:         "MaxItemBytes < 0",
+			opts:         DecOptions{MaxItemBytes: -1},
+			wantErrorMsg: "cbor: invalid MaxItemBytes -1 (range is [0, 2147483647])",
+		},
+		{
+			name:         "MaxItemBytes > 2147483647",
+			opts:         DecOptions{MaxItemBytes: 2147483648},
+			wantErrorMsg: "cbor: invalid MaxItemBytes 2147483648 (range is [0, 2147483647])",
+		},
+		{
 			name:         "IndefLength below range of valid modes",
 			opts:         DecOptions{IndefLength: -1},
 			wantErrorMsg: "cbor: invalid IndefLength -1",
@@ -452,6 +462,7 @@ func TestDecOptions(t *testing.T) {
 		MaxNestedLevels:           100,
 		MaxArrayElements:          102,
 		MaxMapPairs:               101,
+		MaxItemBytes:              100,
 		IndefLength:               IndefLengthForbidden,
 		TagsMd:                    TagsForbidden,
 		IntDec:                    IntDecConvertSigned,
