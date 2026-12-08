@@ -29,10 +29,11 @@ func NewDecoder(r io.Reader) *Decoder {
 // Decode reads CBOR value and decodes it into the value pointed to by v.
 //
 // If the CBOR data item is well-formed but rejected by a value restriction
-// (e.g. NaN, Inf), a serialization restriction (e.g. IndefLength), or
-// can't be decoded into v (e.g. type mismatch), Decode returns the error
-// and advances to the next CBOR data item. Decode doesn't advance if the
-// data item is malformed, exceeds a resource limit, or can't be read completely.
+// (e.g. NaN, Inf), a serialization restriction (e.g. IndefLength,
+// CoreDeterministic), or can't be decoded into v (e.g. type mismatch), Decode
+// returns the error and advances to the next CBOR data item. Decode doesn't
+// advance if the data item is malformed, exceeds a resource limit, or can't be
+// read completely.
 func (dec *Decoder) Decode(v any) error {
 	_, err := dec.readNext(dec.d.dm)
 	if err != nil {
@@ -40,7 +41,7 @@ func (dec *Decoder) Decode(v any) error {
 		// returned from wellformed() caused by the value and serialization
 		// restrictions.
 		switch err.(type) {
-		case *IndefiniteLengthError, *UnacceptableDataItemError, *TagsMdError:
+		case *IndefiniteLengthError, *UnacceptableDataItemError, *TagsMdError, *DeterministicError:
 			n, wellformedSyntaxErr := dec.readNext(dec.d.dm.wellformedSyntaxMode)
 			if wellformedSyntaxErr == nil {
 				// The current CBOR data item has wellformed syntax but contains restricted values.
@@ -111,6 +112,16 @@ func (dec *Decoder) readNext(dm *decMode) (int, error) {
 
 			dec.d.dm = dm
 			validErr = dec.d.wellformed(true, false)
+			if validErr == nil && dm.coreDeterministic {
+				// wellformed() advanced dec.d.off. Restart to validate the
+				// deterministic encoding requirements, then restore the
+				// offset so a later recovery readNext() (and the subsequent
+				// decode) still start at the beginning of the data item.
+				itemOff := dec.d.off
+				dec.d.off = 0
+				validErr = dec.d.deterministic(true)
+				dec.d.off = itemOff
+			}
 
 			dec.d.dm = savedDm // Restore dm in dec.d
 			dec.off = off      // Restore offset

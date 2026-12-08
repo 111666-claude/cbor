@@ -712,6 +712,8 @@ The `RawMessage` type can be used to delay CBOR decoding or precompute CBOR enco
 
 `DecOptions` can be used to adjust limits such as `MaxArrayElements`, `MaxMapPairs`, and `MaxNestedLevels`.  It can also be used to reject duplicate map keys, indefinite-length items, tags, NaN, and infinity.
 
+Set `DecOptions.CoreDeterministic` to enforce the [Core Deterministic Encoding Requirements](https://www.rfc-editor.org/rfc/rfc8949#name-core-deterministic-encoding) (RFC 8949 Section 4.2) while decoding untrusted input.  When enabled, the decoder rejects input that uses a non-preferred (non-shortest) integer, length, tag number, or floating-point representation, contains an indefinite-length item, or has map keys that are not in strictly increasing bytewise lexicographic order (including duplicate keys).  Nested items are checked as well, and the check is applied consistently by `Unmarshal`, `UnmarshalFirst`, `Wellformed`, and `Decoder`.  This accepts exactly the output of `CoreDetEncOptions`, so deterministic data round-trips; the option is disabled by default and does not change existing decoding behavior.
+
 For custom validation beyond `DecOptions`, implement the `cbor.Unmarshaler` interface on user-defined types.
 
 Set limits based on actual requirements instead of setting arbitrary maximums that expose the system to denial-of-service attacks.

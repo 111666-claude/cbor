@@ -938,6 +938,28 @@ type DecOptions struct {
 	// behavior is not influenced by whether or not a type implements json.Unmarshaler.
 	// See Unmarshal for the order in which unmarshaler interfaces are used.
 	JSONUnmarshalerTranscoder Transcoder
+
+	// CoreDeterministic enables validation of the "Core Deterministic Encoding
+	// Requirements" from RFC 8949 Section 4.2. When enabled, well-formed CBOR
+	// input is rejected with a DeterministicError if it:
+	//
+	//  1. Uses a non-preferred (non-shortest) representation for integers,
+	//     lengths (major types 2 through 5), tag numbers, or floating-point
+	//     values. Floating-point values must use the shortest width (16, 32, or
+	//     64 bit) that preserves the value, and NaN must be encoded as
+	//     0xf97e00. This matches the output of CoreDetEncOptions.
+	//  2. Contains an indefinite-length data item.
+	//  3. Contains a map whose keys are not in strictly increasing bytewise
+	//     lexicographic order of their deterministic encodings, or whose keys
+	//     are duplicated (compared by their encoded bytes). Nested maps are
+	//     validated as well.
+	//
+	// The check applies to the complete CBOR data item, including nested items,
+	// and is enforced consistently by Unmarshal, UnmarshalFirst, Wellformed,
+	// and Decoder. It is an additional validation pass that runs after
+	// well-formedness checks; default decoding behavior is unchanged when this
+	// option is disabled.
+	CoreDeterministic bool
 }
 
 // DecMode returns DecMode with immutable options and no tags (safe for concurrency).
@@ -1165,6 +1187,7 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		binaryUnmarshaler:         opts.BinaryUnmarshaler,
 		textUnmarshaler:           opts.TextUnmarshaler,
 		jsonUnmarshalerTranscoder: opts.JSONUnmarshalerTranscoder,
+		coreDeterministic:         opts.CoreDeterministic,
 	}
 
 	dm.wellformedSyntaxMode = newWellformedSyntaxMode(&dm)
@@ -1202,7 +1225,8 @@ func newWellformedSyntaxMode(dm *decMode) *decMode {
 	// NOTE: this function is written to be inlinable.
 	// NOTE: When adding a value or serialization restriction to wellformed(),
 	// the restriction must be allowed here.
-	if dm.nan == NaNDecodeAllowed &&
+	if !dm.coreDeterministic &&
+		dm.nan == NaNDecodeAllowed &&
 		dm.inf == InfDecodeAllowed &&
 		dm.indefLength == IndefLengthAllowed &&
 		dm.tagsMd == TagsAllowed &&
@@ -1224,6 +1248,9 @@ func newWellformedSyntaxMode(dm *decMode) *decMode {
 		simpleValues: defaultSimpleValues,
 		// serialization limitation
 		indefLength: IndefLengthAllowed,
+		// coreDeterministic defaults to false: this mode is used to skip over
+		// well-formed data items rejected by serialization restrictions,
+		// including the CoreDeterministic requirement.
 	}
 }
 
@@ -1304,6 +1331,7 @@ type decMode struct {
 	binaryUnmarshaler         BinaryUnmarshalerMode
 	textUnmarshaler           TextUnmarshalerMode
 	jsonUnmarshalerTranscoder Transcoder
+	coreDeterministic         bool
 
 	// wellformedSyntaxMode is used for wellformedness syntax and resource limitation checks.
 	// wellformedSyntaxMode has all user configured resource limitations (maxNestedLevels,
@@ -1354,6 +1382,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		BinaryUnmarshaler:         dm.binaryUnmarshaler,
 		TextUnmarshaler:           dm.textUnmarshaler,
 		JSONUnmarshalerTranscoder: dm.jsonUnmarshalerTranscoder,
+		CoreDeterministic:         dm.coreDeterministic,
 	}
 }
 
@@ -1371,6 +1400,14 @@ func (dm *decMode) Unmarshal(data []byte, v any) error {
 	d.off = off                       // Restore offset
 	if err != nil {
 		return err
+	}
+
+	if dm.coreDeterministic {
+		detErr := d.deterministic(false)
+		if detErr != nil {
+			return detErr
+		}
+		d.off = off // Restore offset before decoding the value.
 	}
 
 	return d.value(v)
@@ -1392,6 +1429,10 @@ func (dm *decMode) UnmarshalFirst(data []byte, v any) (rest []byte, err error) {
 
 	// If it is well-formed, parse the value. This is structured like this to allow
 	// better test coverage
+	if err == nil && dm.coreDeterministic {
+		err = d.deterministic(true)
+		d.off = off // Restore offset before decoding the value.
+	}
 	if err == nil {
 		err = d.value(v)
 	}
@@ -1430,7 +1471,14 @@ func (dm *decMode) Valid(data []byte) error {
 // an ExtraneousDataError is returned.
 func (dm *decMode) Wellformed(data []byte) error {
 	d := decoder{data: data, dm: dm}
-	return d.wellformed(false, false)
+	if err := d.wellformed(false, false); err != nil {
+		return err
+	}
+	if dm.coreDeterministic {
+		d.off = 0 // wellformed() advanced the offset; restart for deterministic validation.
+		return d.deterministic(false)
+	}
+	return nil
 }
 
 // NewDecoder returns a new decoder that reads from r using dm DecMode.

@@ -64,6 +64,19 @@ func (e *IndefiniteLengthError) Error() string {
 	return "cbor: indefinite-length " + e.t.String() + " isn't allowed"
 }
 
+// DeterministicError indicates that the CBOR input is well-formed but violates
+// a rule of the deterministic encoding requirements enabled by
+// DecOptions.CoreDeterministic (RFC 8949 Section 4.2, "Core Deterministic
+// Encoding Requirements"): a non-preferred (non-shortest) integer, length, tag,
+// or floating-point representation; an indefinite-length item; map keys that
+// are not in strictly increasing bytewise lexicographic order; or duplicate
+// map keys.
+type DeterministicError struct {
+	msg string
+}
+
+func (e *DeterministicError) Error() string { return e.msg }
+
 // TagsMdError indicates found disallowed CBOR tags.
 type TagsMdError struct {
 }
