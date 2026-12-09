@@ -706,6 +706,50 @@ The `RawMessage` type can be used to delay CBOR decoding or precompute CBOR enco
 
 </details>
 
+### JSON Transcoding
+
+`JSONToCBOR` and `CBORToJSON` provide direct, allocation-efficient transcoding
+between JSON and the JSON-compatible subset of CBOR without staging a generic
+value tree:
+
+```go
+// One JSON value -> one CBOR data item.
+cborData, err := cbor.JSONToCBOR(jsonData)
+
+// One CBOR data item -> compact JSON. Integers are emitted as exact decimal
+// literals, so 9007199254740993 (2^53+1) is preserved instead of being
+// rounded to float64 or encoded as a string.
+jsonData, err := cbor.CBORToJSON(cborData)
+```
+
+The supported data model is string-keyed objects, arrays, strings, booleans,
+null, and integers in the CBOR integer range (`0..2^64-1`, `-2^64..-1`);
+non-integral JSON numbers are encoded as CBOR float64 and CBOR
+float16/float32/float64 values are emitted as shortest round-trip JSON numbers.
+CBOR maps with non-string keys and CBOR types without a JSON equivalent (byte
+strings, tags, undefined/simple values other than true/false/null, and NaN or
+infinity) return a descriptive error. The byte-slice functions transcode
+exactly one item and reject trailing data.
+
+For a relay carrying a sequence of messages, use the streaming entry points;
+each input message maps to exactly one output item and boundaries are
+preserved:
+
+```go
+// Stream of concatenated JSON values -> stream of CBOR data items.
+err := cbor.TranscodeJSONToCBOR(dstWriter, srcReader)
+
+// Stream of concatenated CBOR data items -> concatenated compact JSON values
+// (a JSON stream readable by encoding/json.Decoder).
+err := cbor.TranscodeCBORToJSON(dstWriter, srcReader)
+```
+
+`JSONToCBORTranscoder` and `CBORToJSONTranscoder` implement the `Transcoder`
+interface and can be assigned to `EncOptions.JSONMarshalerTranscoder` and
+`DecOptions.JSONUnmarshalerTranscoder`, respectively. `JSON2CBOR`,
+`CBOR2JSON`, `JSONToCBORStream`, and `CBORToJSONStream` are compatibility
+aliases.
+
 ### Security Tips
 
 🔒 Use Go's `io.LimitReader` to limit size when decoding very large or indefinite size data.
