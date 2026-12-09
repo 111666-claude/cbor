@@ -168,6 +168,30 @@ As a special case, struct field tag "-" omits the field.
 
 NOTE: When a struct uses `toarray`, the encoder will ignore `omitempty` and `omitzero` to prevent position of encoded array elements from changing. This allows decoder to match encoded elements to their Go struct field.
 
+### Capturing the Original CBOR with `RawContent`
+
+A field of type `cbor.RawContent` (modeled after Go's `encoding/asn1.RawContent`) captures the exact bytes of the CBOR data item decoded into the enclosing struct, while every other field is decoded normally.  This provides both the decoded Go values and the original wire bytes (for example, to verify a signature over the signed CBOR).
+
+```Go
+type Signed struct {
+    X   int            `cbor:"x"`
+    Raw cbor.RawContent // any field name works; captures the whole struct item
+}
+
+data := []byte{0xa1, 0x61, 0x78, 0x18, 0x01} // a1 61 78 18 01 = {"x": 1}
+var v Signed
+if err := cbor.Unmarshal(data, &v); err != nil {
+    panic(err)
+}
+// v.X == 1
+// v.Raw is exactly a1 61 78 18 01: nested containers, tags, and
+// non-preferred integer encodings (18 01 instead of 01) are preserved.
+
+out, _ := cbor.Marshal(v) // canonical re-encoding from typed fields: a1 61 78 01
+```
+
+`RawContent` is decode-only metadata and is omitted when the struct is encoded; encoding always uses the decoded typed fields and never reuses or overwrites the captured bytes.  Each struct level may declare its own `RawContent` field to capture that level's item (including nested structs).  A streaming `Decoder` fills an independent copy on each `Decode` call, and a truncated or invalid item returns an error without delivering captured bytes.  A plain `[]byte` field tagged with `cbor:",rawcontent"` is treated the same way as a `cbor.RawContent` field.
+
 ![alt text](https://github.com/fxamacker/images/raw/master/cbor/v2.3.0/cbor_struct_tags_api.svg?sanitize=1 "CBOR API and Go Struct Tags")
 
 > [!NOTE]
@@ -703,6 +727,8 @@ Interfaces identical or comparable to Go `encoding` packages include:
 `Marshaler`, `Unmarshaler`, `BinaryMarshaler`, and `BinaryUnmarshaler`.
 
 The `RawMessage` type can be used to delay CBOR decoding or precompute CBOR encoding.
+
+The `RawContent` type can be used as a struct field to capture the exact raw bytes of the enclosing CBOR item while the struct's other fields are decoded normally (see [Capturing the Original CBOR with `RawContent`](#capturing-the-original-cbor-with-rawcontent)).
 
 </details>
 

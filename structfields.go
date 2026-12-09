@@ -13,14 +13,15 @@ import (
 
 // field holds shared struct field metadata returned by collectFields().
 type field struct {
-	name      string
-	nameAsInt int64 // used to match field name with CBOR int
-	idx       []int
-	typ       reflect.Type // used during cache building only
-	keyAsInt  bool         // used to encode/decode field name as int
-	tagged    bool         // used to choose dominant field (at the same level tagged fields dominate untagged fields)
-	omitEmpty bool         // used to skip empty field
-	omitZero  bool         // used to skip zero field
+	name       string
+	nameAsInt  int64 // used to match field name with CBOR int
+	idx        []int
+	typ        reflect.Type // used during cache building only
+	keyAsInt   bool         // used to encode/decode field name as int
+	tagged     bool         // used to choose dominant field (at the same level tagged fields dominate untagged fields)
+	omitEmpty  bool         // used to skip empty field
+	omitZero   bool         // used to skip zero field
+	rawContent bool         // captures the exact bytes of the enclosing CBOR item (cbor.RawContent or "rawcontent" tag option)
 }
 
 type fields []*field
@@ -196,7 +197,7 @@ func appendFields(
 
 		// Parse field tag options
 		var tagFieldName string
-		var omitempty, omitzero, keyasint bool
+		var omitempty, omitzero, keyasint, rawContentTag bool
 		for j := 0; tag != ""; j++ {
 			var token string
 			before, after, ok := strings.Cut(tag, ",")
@@ -215,6 +216,8 @@ func appendFields(
 					omitzero = true
 				case "keyasint":
 					keyasint = true
+				case "rawcontent":
+					rawContentTag = true
 				}
 			}
 		}
@@ -228,15 +231,23 @@ func appendFields(
 		copy(fIdx, idx)
 		fIdx[len(fIdx)-1] = i
 
+		// A field of type cbor.RawContent (or pointer to it) is a raw-capture
+		// marker for the enclosing CBOR item, regardless of its field name.
+		// The "rawcontent" tag option provides the same marker for a []byte
+		// field.  Marker fields are not matched as ordinary map keys and are
+		// omitted from encoding.
+		isRawContent := ft == typeRawContent || rawContentTag
+
 		if !f.Anonymous || ft.Kind() != reflect.Struct || tagFieldName != "" {
 			flds = append(flds, &field{
-				name:      fieldName,
-				idx:       fIdx,
-				typ:       f.Type,
-				omitEmpty: omitempty,
-				omitZero:  omitzero,
-				keyAsInt:  keyasint,
-				tagged:    tagged})
+				name:       fieldName,
+				idx:        fIdx,
+				typ:        f.Type,
+				omitEmpty:  omitempty,
+				omitZero:   omitzero,
+				keyAsInt:   keyasint,
+				tagged:     tagged,
+				rawContent: isRawContent})
 		} else {
 			if nTypes == nil {
 				nTypes = make(map[reflect.Type][][]int)

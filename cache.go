@@ -133,8 +133,22 @@ type decodingStructType struct {
 	fields               decodingFields
 	fieldIndicesByName   map[string]int // Only populated if toArray is false
 	fieldIndicesByIntKey map[int64]int  // Only populated if toArray is false
+	rawContentFields     fields         // RawContent marker fields that capture the enclosing item's bytes
 	err                  error
 	toArray              bool
+}
+
+// splitRawContentFields separates RawContent marker fields from the ordinary
+// struct fields used for key matching, array positions, and encoding.
+func splitRawContentFields(flds fields) (rawContentFlds fields, ordinaryFlds fields) {
+	for _, f := range flds {
+		if f.rawContent {
+			rawContentFlds = append(rawContentFlds, f)
+		} else {
+			ordinaryFlds = append(ordinaryFlds, f)
+		}
+	}
+	return rawContentFlds, ordinaryFlds
 }
 
 func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
@@ -148,6 +162,10 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 
 	flds, structOptions := collectFields(t)
 
+	// RawContent marker fields capture the exact bytes of the enclosing CBOR
+	// item and are not ordinary map keys or array elements.
+	rawContentFlds, flds := splitRawContentFields(flds)
+
 	hasToArray, hasToIndefArray, err := parseArrayStructOptions(t, structOptions)
 	if err != nil {
 		structType := &decodingStructType{err: err}
@@ -158,7 +176,11 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 	// accepts definite- and indefinite-length arrays interchangeably, so
 	// the same code path serves both options.
 	if hasToArray || hasToIndefArray {
-		return getDecodingStructToArrayType(t, flds)
+		st, err := getDecodingStructToArrayType(t, flds)
+		if err == nil {
+			st.rawContentFields = rawContentFlds
+		}
+		return st, err
 	}
 
 	fieldIndicesByName := make(map[string]int, len(flds))
@@ -213,6 +235,7 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 		fields:               decFlds,
 		fieldIndicesByName:   fieldIndicesByName,
 		fieldIndicesByIntKey: fieldIndicesByIntKey,
+		rawContentFields:     rawContentFlds,
 	}
 	decodingStructTypeCache.Store(t, structType)
 	return structType, nil
@@ -289,6 +312,9 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 	}
 
 	flds, structOptions := collectFields(t)
+
+	// RawContent marker fields are decode-only metadata and are never encoded.
+	_, flds = splitRawContentFields(flds)
 
 	hasToArray, hasToIndefArray, err := parseArrayStructOptions(t, structOptions)
 	if err != nil {

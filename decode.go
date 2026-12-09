@@ -2885,6 +2885,15 @@ func (d *decoder) parseArrayToStruct(v reflect.Value, tInfo *typeInfo) error {
 			}
 		}
 	}
+
+	// Fill RawContent marker fields with the exact bytes of this array item
+	// after the entire array decoded successfully.
+	if err == nil && len(structType.rawContentFields) > 0 {
+		if rawErr := fillRawContentFields(v, structType.rawContentFields, d.data[start:d.off]); rawErr != nil {
+			err = rawErr
+		}
+	}
+
 	return err
 }
 
@@ -2966,6 +2975,10 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 			errorMsg: "cannot decode CBOR map to struct with toarray option",
 		}
 	}
+
+	// Record the start of the map item so a RawContent marker field can be
+	// filled with the item's exact original bytes after successful decoding.
+	rawStart := d.off
 
 	// Get CBOR map size
 	_, _, val, indefiniteLength := d.readHeadWithIndefiniteLengthFlag()
@@ -3135,6 +3148,17 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 			if unmatchedErr := handleUnmatchedMapEntry(d, otherKey, i, count, hasSize, &unmatchedMapKeys); unmatchedErr != nil {
 				return unmatchedErr
 			}
+		}
+	}
+
+	// Fill RawContent marker fields with the exact bytes of this map item.
+	// Only do so when the whole item decoded without error: a truncated or
+	// malformed item is rejected by well-formedness before this point, and a
+	// field-level decode error means the struct is incomplete, so no captured
+	// bytes are delivered as if they were a valid complete original item.
+	if err == nil && len(structType.rawContentFields) > 0 {
+		if rawErr := fillRawContentFields(v, structType.rawContentFields, d.data[rawStart:d.off]); rawErr != nil {
+			err = rawErr
 		}
 	}
 
