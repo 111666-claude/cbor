@@ -23,6 +23,25 @@ type field struct {
 	omitZero  bool         // used to skip zero field
 }
 
+// rawContentFieldName is the name of the reserved struct field that receives
+// the exact raw CBOR bytes of the data item decoded into the struct.
+const rawContentFieldName = "RawContent"
+
+// getRawContentFieldIdx returns the index of the top-level, exported field
+// named RawContent of type RawMessage, or -1 if t has no such field. The
+// field is excluded from normal field collection in appendFields(), so a
+// cbor:"-" tag (commonly used to document that the field is not a map key)
+// does not disqualify it. The field is filled directly by the decoder.
+func getRawContentFieldIdx(t reflect.Type) int {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		if f.Name == rawContentFieldName && f.Type == typeRawMessage && f.IsExported() {
+			return i
+		}
+	}
+	return -1
+}
+
 type fields []*field
 
 // encodingField extends field with encoding-specific data.
@@ -189,6 +208,14 @@ func appendFields(
 			tag = f.Tag.Get("json")
 		}
 		if tag == "-" {
+			continue
+		}
+
+		// A top-level field named RawContent of type RawMessage is reserved for
+		// capturing the exact CBOR bytes of the whole data item decoded into the
+		// struct. It is never matched against CBOR map keys or array elements and
+		// is never encoded; getRawContentFieldIdx() detects it separately.
+		if !f.Anonymous && f.Name == rawContentFieldName && f.Type == typeRawMessage {
 			continue
 		}
 

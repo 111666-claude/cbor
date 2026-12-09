@@ -135,6 +135,7 @@ type decodingStructType struct {
 	fieldIndicesByIntKey map[int64]int  // Only populated if toArray is false
 	err                  error
 	toArray              bool
+	rawContentIdx        int // Index of the reserved RawContent field, or -1
 }
 
 func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
@@ -213,6 +214,7 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 		fields:               decFlds,
 		fieldIndicesByName:   fieldIndicesByName,
 		fieldIndicesByIntKey: fieldIndicesByIntKey,
+		rawContentIdx:        getRawContentFieldIdx(t),
 	}
 	decodingStructTypeCache.Store(t, structType)
 	return structType, nil
@@ -240,8 +242,9 @@ func getDecodingStructToArrayType(t reflect.Type, flds fields) (*decodingStructT
 	}
 
 	structType := &decodingStructType{
-		fields:  decFlds,
-		toArray: true,
+		fields:        decFlds,
+		toArray:       true,
+		rawContentIdx: getRawContentFieldIdx(t),
 	}
 	decodingStructTypeCache.Store(t, structType)
 	return structType, nil

@@ -1484,7 +1484,31 @@ func (d *decoder) value(v any) error {
 
 // parseToValue decodes CBOR data to value.  It assumes data is well-formed,
 // and does not perform bounds checking.
-func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolint:gocyclo
+//
+// If v is a struct with a reserved RawContent field, the exact bytes of the
+// whole CBOR data item (including enclosing tags) are copied into that field
+// after the item is decoded successfully.
+func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error {
+	return d.parseToValueInner(v, tInfo, false)
+}
+
+// parseToValueInner does the work of parseToValue. skipRawContent is set when
+// an outer parseToValue call is already responsible for filling the struct's
+// RawContent field, so nested recursive calls don't overwrite it.
+func (d *decoder) parseToValueInner(v reflect.Value, tInfo *typeInfo, skipRawContent bool) error { //nolint:gocyclo
+	// If the destination is a struct with a reserved RawContent field, record
+	// the offset before any enclosing tag (e.g. self-described CBOR) is
+	// stripped. The field itself is filled after pointer/interface resolution
+	// and only when decoding succeeds.
+	var rawContentFld *decodingStructType
+	if !skipRawContent && tInfo.nonPtrKind == reflect.Struct && v.CanSet() {
+		if structType, structTypeErr := getDecodingStructType(tInfo.nonPtrType); structTypeErr == nil &&
+			structType.rawContentIdx >= 0 {
+			rawContentFld = structType
+		}
+	}
+	rawStart := d.off
+
 	// Strip self-described CBOR tag number before checking for CBOR null/undefined,
 	// so that 55799(null) decodes the same as null.
 	for d.nextCBORType() == cborTypeTag {
@@ -1572,6 +1596,19 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 				break
 			}
 		}
+	}
+
+	// Fill the reserved RawContent field with the exact bytes of the whole
+	// data item once the struct value has been resolved and decoding succeeds.
+	if rawContentFld != nil {
+		if err := d.parseToValueInner(v, tInfo, true); err != nil {
+			return err
+		}
+		// Copy the bytes because the decoder's buffer may be reused or
+		// compacted (e.g. streaming Decoder reads more data).
+		fv := v.Field(rawContentFld.rawContentIdx)
+		fv.SetBytes(append(RawMessage(nil), d.data[rawStart:d.off]...))
+		return nil
 	}
 
 	if tInfo.spclType != specialTypeNone {
@@ -1801,11 +1838,11 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 			// If conversion for interoperability with text encodings is not configured,
 			// treat tags 21-23 as unregistered tags.
 			if d.dm.byteStringToString == ByteStringToStringAllowedWithExpectedLaterEncoding || d.dm.byteStringExpectedFormat != ByteStringExpectedFormatNone {
-				return d.parseToValueWithExpectedLaterEncodingTag(v, tInfo, tagNum)
+				return d.parseToValueWithExpectedLaterEncodingTag(v, tInfo, tagNum, skipRawContent)
 			}
 		}
 
-		return d.parseToValue(v, tInfo)
+		return d.parseToValueInner(v, tInfo, skipRawContent)
 
 	case cborTypeArray:
 		switch tInfo.nonPtrKind {
@@ -2393,12 +2430,12 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 	return nil, nil
 }
 
-func (d *decoder) parseToValueWithExpectedLaterEncodingTag(v reflect.Value, tInfo *typeInfo, tagNum uint64) error {
+func (d *decoder) parseToValueWithExpectedLaterEncodingTag(v reflect.Value, tInfo *typeInfo, tagNum uint64, skipRawContent bool) error {
 	d.expectedLaterEncodingTags = append(d.expectedLaterEncodingTags, tagNum)
 	defer func() {
 		d.expectedLaterEncodingTags = d.expectedLaterEncodingTags[:len(d.expectedLaterEncodingTags)-1]
 	}()
-	return d.parseToValue(v, tInfo)
+	return d.parseToValueInner(v, tInfo, skipRawContent)
 }
 
 func (d *decoder) parseWithExpectedLaterEncodingTag(tagNum uint64) (any, error) {
