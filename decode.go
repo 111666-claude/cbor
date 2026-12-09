@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,6 +55,11 @@ import (
 //	CBOR times (tag 0 and 1) decode to time.Time.
 //	CBOR bignums (tag 2 and 3) decode to big.Int.
 //	CBOR tags with an unrecognized number decode to cbor.Tag
+//
+// When DecOptions.IntDec is set to IntDecConvertJSONNumber, all CBOR integers
+// (major type 0 and 1 and bignum tags 2 and 3, including those nested inside
+// arrays and maps) instead decode to json.Number holding their exact decimal
+// representation. CBOR floating-point numbers still decode to float64.
 //
 // To unmarshal a CBOR array into a slice, Unmarshal allocates a new slice
 // if the CBOR array is empty or slice capacity is less than CBOR array length.
@@ -359,8 +365,10 @@ func (tm TagsMode) valid() bool {
 	return tm >= 0 && tm < maxTagsMode
 }
 
-// IntDecMode specifies which Go type (int64, uint64, or big.Int) should
-// be used when decoding CBOR integers (major type 0 and 1) to a value of type any.
+// IntDecMode specifies which Go type (int64, uint64, big.Int, or
+// encoding/json.Number) should be used when decoding CBOR integers
+// (major type 0 and 1, and bignum tags 2 and 3 in the JSONNumber mode)
+// to a value of type any.
 type IntDecMode int
 
 const (
@@ -393,6 +401,25 @@ const (
 	// - int64 if value fits
 	// - big.Int or *big.Int (see BigIntDecMode) if value doesn't fit into int64
 	IntDecConvertSignedOrBigInt
+
+	// IntDecConvertJSONNumber affects how CBOR integers decode to a value of type any.
+	// It makes every CBOR integer (major type 0 and 1, as well as CBOR bignum
+	// tags 2 and 3, including integers nested in arrays and maps) decode to
+	// encoding/json.Number containing its exact decimal representation.
+	// The conversion is performed from the mathematical integer value, so
+	// values outside the exact integer range of float64 (e.g. 2^53+1) are
+	// not rounded. Unlike the other IntDecMode values, the BigIntDec option
+	// has no effect in this mode because bignums are also represented as
+	// json.Number text.
+	//
+	// CBOR floating-point numbers still decode to float64 (or float32/float16
+	// widened to float64), and CBOR integers decoded into destinations with a
+	// concrete Go integer type keep their original behavior.
+	//
+	// This mode is useful when CBOR is decoded into any and then fed into a
+	// numeric pipeline that expects the same representation as
+	// encoding/json with Decoder.UseNumber.
+	IntDecConvertJSONNumber
 
 	maxIntDec
 )
@@ -832,8 +859,14 @@ type DecOptions struct {
 	// TagsMd specifies whether to allow CBOR tags (major type 6).
 	TagsMd TagsMode
 
-	// IntDec specifies which Go integer type (int64, uint64, or [big.Int]) to use
-	// when decoding CBOR int (major type 0 and 1) to a value of type any.
+	// IntDec specifies which Go integer type (int64, uint64, big.Int, or
+	// encoding/json.Number) to use when decoding CBOR int (major type 0 and 1,
+	// including bignum tags 2 and 3) to a value of type any.
+	//
+	// The default IntDecConvertNone decodes CBOR unsigned integers to uint64
+	// and CBOR negative integers to int64 (or big.Int when they overflow
+	// int64). Set IntDecConvertJSONNumber to decode all CBOR integers as exact
+	// decimal json.Number values instead.
 	IntDec IntDecMode
 
 	// MapKeyByteString specifies how to decode CBOR byte string as map key
@@ -2093,6 +2126,27 @@ func (d *decoder) parseToJSONUnmarshaler(v reflect.Value) error {
 	return errors.New("cbor: failed to assert " + v.Type().String() + " as json.Unmarshaler")
 }
 
+// jsonNumberFromPositiveCBORInt converts the argument of a CBOR unsigned
+// integer (major type 0) to its exact decimal representation as json.Number.
+func jsonNumberFromPositiveCBORInt(val uint64) json.Number {
+	return json.Number(strconv.FormatUint(val, 10))
+}
+
+// jsonNumberFromNegativeCBORInt converts the argument of a CBOR negative
+// integer (major type 1) to its exact decimal representation as json.Number.
+// The represented mathematical value is -1-val.
+func jsonNumberFromNegativeCBORInt(val uint64) json.Number {
+	if val <= math.MaxInt64 {
+		return json.Number(strconv.FormatInt(int64(-1)^int64(val), 10))
+	}
+	// val doesn't fit in int64 as an argument, so -1-val is smaller than
+	// math.MinInt64 and must be formatted with big.Int to stay exact.
+	bi := new(big.Int).SetUint64(val)
+	bi.Add(bi, big.NewInt(1))
+	bi.Neg(bi)
+	return json.Number(bi.String())
+}
+
 // parse parses CBOR data and returns value in default Go type.
 // It assumes data is well-formed, and does not perform bounds checking.
 func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyclo
@@ -2128,6 +2182,9 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 		case IntDecConvertNone:
 			return val, nil
 
+		case IntDecConvertJSONNumber:
+			return jsonNumberFromPositiveCBORInt(val), nil
+
 		case IntDecConvertSigned, IntDecConvertSignedOrFail:
 			if val > math.MaxInt64 {
 				return nil, &UnmarshalTypeError{
@@ -2156,6 +2213,10 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 
 	case cborTypeNegativeInt:
 		_, _, val := d.readHead()
+
+		if d.dm.intDec == IntDecConvertJSONNumber {
+			return jsonNumberFromNegativeCBORInt(val), nil
+		}
 
 		if val > math.MaxInt64 {
 			// CBOR negative integer value overflows Go int64, use big.Int instead.
@@ -2282,6 +2343,10 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 			b, _ := d.parseByteString()
 			bi := new(big.Int).SetBytes(b)
 
+			if d.dm.intDec == IntDecConvertJSONNumber {
+				return json.Number(bi.String()), nil
+			}
+
 			if d.dm.bigIntDec == BigIntDecodePointer {
 				return bi, nil
 			}
@@ -2292,6 +2357,10 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 			bi := new(big.Int).SetBytes(b)
 			bi.Add(bi, big.NewInt(1))
 			bi.Neg(bi)
+
+			if d.dm.intDec == IntDecConvertJSONNumber {
+				return json.Number(bi.String()), nil
+			}
 
 			if d.dm.bigIntDec == BigIntDecodePointer {
 				return bi, nil
