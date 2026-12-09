@@ -65,9 +65,14 @@ import (
 //
 // Marshal supports format string stored under the "cbor" key in the struct
 // field's tag.  CBOR format string can specify the name of the field,
-// "omitempty", "omitzero" and "keyasint" options, and special case "-" for
-// field omission. If "cbor" key is absent, Marshal uses "json" key.
+// "omitempty", "omitzero", "keyasint" and "unknown" options, and special
+// case "-" for field omission. If "cbor" key is absent, Marshal uses "json" key.
 // The "omitzero" option matches Go 1.24+ stdlib encoding/json behavior.
+//
+// The "unknown" option marks a field of type UnknownFields (or
+// map[string]RawMessage) as the unknown-field collector. Its entries are
+// encoded as sibling map key/value pairs at the same map level, with each
+// value emitted verbatim as its raw CBOR. See UnknownFields for details.
 //
 // Struct field name is treated as integer if it has "keyasint" option in
 // its format string.  The format string must specify an integer as its
@@ -1599,10 +1604,43 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 
 	dst = em.appendTagBytes(dst, v)
 
+	// Resolve the unknown-field collector (if any) up front so its entries can
+	// be emitted and counted, and so key collisions with known fields can be
+	// rejected before writing any of them.
+	var unknownEntries []unknownFieldEntry
+	var collectorKeyNames map[string]struct{}
+	if cf := structType.unknownCollector; cf != nil {
+		fv, _ := getFieldValue(v, cf.idx, func(reflect.Value) (reflect.Value, error) {
+			// Skip null pointer to embedded struct
+			return reflect.Value{}, nil
+		})
+		if fv.IsValid() {
+			unknownEntries, err = collectUnknownFieldEntries(fv)
+			if err != nil {
+				return dst, err
+			}
+		}
+		if len(unknownEntries) > 0 {
+			collectorKeyNames = make(map[string]struct{}, len(unknownEntries))
+			for _, entry := range unknownEntries {
+				collectorKeyNames[entry.key] = struct{}{}
+			}
+		}
+	}
+
+	// Reserve the map head with the maximum possible entry count: the
+	// collector field occupies one field slot but contributes one entry per
+	// collected key. The head is rewritten (and entries shifted) later if
+	// the actual count is smaller, e.g. due to omitempty.
+	headFieldCount := len(flds)
+	if cf := structType.unknownCollector; cf != nil {
+		headFieldCount = len(flds) - 1 + len(unknownEntries)
+	}
+
 	// Encode head with struct field count.
 	// Head is rewritten later if actual encoded field count is different from struct field count.
 	headBeginOffset := len(dst)
-	dst = appendHead(dst, byte(cborTypeMap), uint64(len(flds)))
+	dst = appendHead(dst, byte(cborTypeMap), uint64(headFieldCount))
 	encodedHeadLen := len(dst) - headBeginOffset
 
 	kvBeginOffset := len(dst)
@@ -1642,9 +1680,24 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 			}
 		}
 
+		if f.unknownCollector {
+			// Collected entries are appended below in sort order.
+			continue
+		}
+
 		if !f.keyAsInt && em.fieldName == FieldNameToByteString {
+			// A byte-string-encoded key never equals a collected text-string
+			// key, so no collision check is needed on this path.
 			dst = append(dst, f.cborNameByteString...)
 		} else { // int or text string
+			// A collected text-string key must not collide with a known field
+			// key that is actually being encoded, or the output would contain a
+			// duplicate map key.
+			if !f.keyAsInt && len(collectorKeyNames) > 0 {
+				if _, collides := collectorKeyNames[f.name]; collides {
+					return dst, fmt.Errorf("cbor: unknown field %q conflicts with known field %s.%s", f.name, v.Type(), f.name)
+				}
+			}
 			dst = append(dst, f.cborName...)
 		}
 
@@ -1655,7 +1708,35 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 		kvCount++
 	}
 
-	if len(flds) == kvCount {
+	switch em.sort {
+	case SortNone, SortFastShuffle:
+		// Append collected entries after the known fields, in key order.
+		for _, entry := range unknownEntries {
+			dst = append(dst, entry.encodedKey...)
+			if dst, err = appendUnknownFieldValue(dst, em, entry); err != nil {
+				return dst, err
+			}
+			kvCount++
+		}
+	default:
+		// The known fields were already emitted in canonical order. Append the
+		// collected entries at their sorted positions in the same order so the
+		// resulting map is globally sorted.
+		for _, entry := range unknownEntries {
+			pos, insertErr := findSortedInsertOffset(dst, kvBeginOffset, em.sort, entry.encodedKey)
+			if insertErr != nil {
+				return dst, insertErr
+			}
+			var valueBytes []byte
+			if valueBytes, err = appendUnknownFieldValue(nil, em, entry); err != nil {
+				return dst, err
+			}
+			dst = slices.Insert(dst, pos, append(entry.encodedKey, valueBytes...)...)
+			kvCount++
+		}
+	}
+
+	if headFieldCount == kvCount {
 		// Encoded element count in head is the same as actual element count.
 		return dst, nil
 	}

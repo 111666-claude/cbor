@@ -151,6 +151,11 @@ The "omitzero" option omits zero values from encoding, matching
 For example, "toarray" makes struct fields encode to array elements.  And "keyasint"
 makes struct fields encode to elements of CBOR map with int keys.
 
+The "unknown" tag option on an UnknownFields (or map[string]RawMessage) field
+collects unmatched text-string map keys with their raw CBOR values and writes
+them back to the same map level on encoding, which is useful for forwarding
+future protocol fields. See UnknownFields for details.
+
 https://raw.githubusercontent.com/fxamacker/images/master/cbor/v2.0.0/cbor_easy_api.png
 
 Struct tag options are listed at https://github.com/fxamacker/cbor#struct-tags

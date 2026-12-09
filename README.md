@@ -369,7 +369,7 @@ err = em.MarshalToBuffer(v, &buf) // encode v to provided buf
 
 ### Struct Tags
 
-Struct tag options (`toarray`, `keyasint`, `omitempty`, `omitzero`) reduce encoded size of structs.
+Struct tag options (`toarray`, `keyasint`, `omitempty`, `omitzero`, `unknown`) reduce encoded size of structs and control field handling.
 
 As a special case, struct field tag "-" omits the field.
 
@@ -500,6 +500,60 @@ JSON: {"Foo":{"Qux":{}}}
 </details>
 
 Struct tag options simplify use of CBOR-based protocols that require CBOR arrays or maps with integer keys.
+
+### Preserving Unknown Fields
+
+Decoding a CBOR map into a struct ignores map keys that don't match a known field. To preserve fields added by newer versions of a protocol (for example, forwarding a configuration object), declare one collector field of type `cbor.UnknownFields` (or `map[string]cbor.RawMessage`) with the `unknown` tag option:
+
+```Go
+package main
+
+import (
+	"encoding/hex"
+	"fmt"
+
+	"github.com/fxamacker/cbor/v2"
+)
+
+type Config struct {
+	ID    int                `cbor:"id"`
+	Extra cbor.UnknownFields `cbor:",unknown"`
+}
+
+func main() {
+	// a2 62 69 64 01 66 66 75 74 75 72 65 a1 61 78 02
+	// { "id": 1, "future": { "x": 2 } }
+	data, _ := hex.DecodeString("a26269640166667574757265a1617802")
+
+	var cfg Config
+	if err := cbor.Unmarshal(data, &cfg); err != nil {
+		panic(err)
+	}
+
+	fmt.Println(cfg.ID)                                  // 1
+	fmt.Printf("%x\n", cfg.Extra["future"])             // a1617802 (raw CBOR value)
+
+	out, err := cbor.Marshal(cfg)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("%x\n", out)                              // original bytes, including "future"
+	// Output:
+	// 1
+	// a1617802
+	// a26269640166667574757265a1617802
+}
+```
+
+The collector receives unmatched **text-string** keys and their raw encoded CBOR values (`cbor.RawMessage`). Known fields are decoded by their declared types as usual, and each nested struct can declare its own collector for its own map level. When the struct is encoded, collected entries are written back into the same map level with their original raw values. Under canonical sort modes, collected entries are placed in their globally sorted positions; otherwise they follow the known fields in bytewise key order.
+
+Unknown-field collection is opt-in, so structs without a collector keep the default decoding behavior. Additional rules:
+
+- `DecOptions.ExtraReturnErrors` with `ExtraDecErrorUnknownField` still returns `UnknownFieldError` for unknown keys and takes precedence over collection.
+- Duplicate collected keys follow `DecOptions.DupMapKey`: `DupMapKeyEnforcedAPF` returns `DupMapKeyError`; the default `DupMapKeyQuiet` keeps the first occurrence.
+- A name conflict between a collector and a known field, more than one collector per map level, an unsupported collector type, or using a collector with `toarray`/`toindefarray` returns an explicit error when the struct type is first used.
+- Encoding rejects a collected key that collides with a known field key that is actually being encoded (for example, one not skipped by `omitempty`), because it would produce a map with a duplicate key.
+- Invalid raw CBOR stored in a collector is rejected when encoding.
 
 ### CBOR Tags
 
