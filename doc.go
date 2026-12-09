@@ -3,17 +3,19 @@
 
 /*
 Package cbor is a modern CBOR codec (RFC 8949 & RFC 8742) with CBOR tags,
-Go struct tag options (toarray/keyasint/omitempty/omitzero), Core Deterministic Encoding,
+Go struct tag options (toarray/keyasint/omitempty/omitzero/flatten), Core Deterministic Encoding,
 CTAP2, Canonical CBOR, float64->32->16, and duplicate map key detection.
 
 Encoding options allow "preferred serialization" by encoding integers and floats
 to their smallest forms (e.g. float16) when values fit.
 
-Struct tag options "keyasint", "toarray", "omitempty", and "omitzero" reduce encoding size
+Struct tag options "keyasint", "toarray", "omitempty", "omitzero", and "flatten" reduce encoding size
 and reduce programming effort.
 
 For example, "toarray" tag makes struct fields encode to CBOR array elements.  And
 "keyasint" makes a field encode to an element of CBOR map with specified int key.
+The "flatten" tag on an anonymously embedded map merges the map's key-value pairs
+into the enclosing struct's CBOR map instead of nesting them under the map field's name.
 
 Latest docs can be viewed at https://github.com/fxamacker/cbor
 
@@ -142,7 +144,7 @@ Except for the blank field "_", unexported fields must not have any `cbor` or
 `json` struct tags other than `cbor:"-"` or `json:"-"`. Only the blank field may
 have the `cbor:",toarray"` or `cbor:",toindefarray"` struct tag.
 
-Struct tag options like "keyasint", "toarray", "omitempty", and "omitzero" make it easy to use
+Struct tag options like "keyasint", "toarray", "omitempty", "omitzero", and "flatten" make it easy to use
 very compact formats like COSE and CWT (CBOR Web Tokens) with structs.
 
 The "omitzero" option omits zero values from encoding, matching
@@ -150,6 +152,15 @@ The "omitzero" option omits zero values from encoding, matching
 
 For example, "toarray" makes struct fields encode to array elements.  And "keyasint"
 makes struct fields encode to elements of CBOR map with int keys.
+
+The "flatten" option on an anonymously embedded map (e.g. `Extra `cbor:",flatten"`)
+encodes the map entries as pairs of the same CBOR map as the struct's fixed fields,
+and decodes unmatched keys back into the map. A key that duplicates a fixed field
+key causes Marshal to return an error. The same behavior can be enabled for all
+anonymous embedded maps with EncOptions.FlattenEmbeddedMaps and
+DecOptions.FlattenEmbeddedMaps, or for one struct with the special "_" field tag
+`cbor:",flatten"`. Without any opt-in, embedded maps keep their previous nested
+wire format.
 
 https://raw.githubusercontent.com/fxamacker/images/master/cbor/v2.0.0/cbor_easy_api.png
 

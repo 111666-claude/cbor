@@ -927,6 +927,16 @@ type DecOptions struct {
 	// implement json.Unmarshaler but do not also implement cbor.Unmarshaler. If nil, decoding
 	// behavior is not influenced by whether or not a type implements json.Unmarshaler.
 	JSONUnmarshalerTranscoder Transcoder
+
+	// FlattenEmbeddedMaps specifies whether CBOR map keys that do not match a
+	// fixed struct field are decoded into anonymous embedded map fields instead
+	// of being skipped or reported as unknown fields. This is the decoding
+	// counterpart of EncOptions.FlattenEmbeddedMaps.
+	//
+	// When false (default), only structs whose embedded map field carries the
+	// per-field `flatten` cbor tag option (or whose special "_" field carries
+	// the struct-level `flatten` option) collect unmatched keys into the map.
+	FlattenEmbeddedMaps bool
 }
 
 // DecMode returns DecMode with immutable options and no tags (safe for concurrency).
@@ -1154,6 +1164,7 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		binaryUnmarshaler:         opts.BinaryUnmarshaler,
 		textUnmarshaler:           opts.TextUnmarshaler,
 		jsonUnmarshalerTranscoder: opts.JSONUnmarshalerTranscoder,
+		flattenEmbeddedMaps:       opts.FlattenEmbeddedMaps,
 	}
 
 	dm.wellformedSyntaxMode = newWellformedSyntaxMode(&dm)
@@ -1293,6 +1304,7 @@ type decMode struct {
 	binaryUnmarshaler         BinaryUnmarshalerMode
 	textUnmarshaler           TextUnmarshalerMode
 	jsonUnmarshalerTranscoder Transcoder
+	flattenEmbeddedMaps       bool
 
 	// wellformedSyntaxMode is used for wellformedness syntax and resource limitation checks.
 	// wellformedSyntaxMode has all user configured resource limitations (maxNestedLevels,
@@ -1343,6 +1355,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		BinaryUnmarshaler:         dm.binaryUnmarshaler,
 		TextUnmarshaler:           dm.textUnmarshaler,
 		JSONUnmarshalerTranscoder: dm.jsonUnmarshalerTranscoder,
+		FlattenEmbeddedMaps:       dm.flattenEmbeddedMaps,
 	}
 }
 
@@ -2922,6 +2935,15 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 
 	caseInsensitive := d.dm.fieldNameMatching == FieldNameMatchingPreferCaseSensitive
 
+	// Collect the struct's active flatten map fields. Unmatched CBOR keys are
+	// routed into the first one whose key type can accept the key.
+	var flatFlds decodingFields
+	for _, f := range structType.fields {
+		if flattenActive(&f.field, structType.flattenStructOption, d.dm.flattenEmbeddedMaps) {
+			flatFlds = append(flatFlds, f)
+		}
+	}
+
 	for i := 0; (hasSize && i < count) || (!hasSize && !d.foundBreak()); i++ {
 		t := d.nextCBORType()
 
@@ -2971,7 +2993,18 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 				}
 			}
 
-			// No matching struct field found.
+			// No matching struct field found. Route the entry into a flatten
+			// embedded map when one accepts string keys.
+			if len(flatFlds) > 0 {
+				routed, flatErr := d.routeFlatMapEntry(v, flatFlds, reflect.ValueOf(string(keyBytes)), string(keyBytes), i, count, hasSize, &unmatchedMapKeys)
+				if routed {
+					if flatErr != nil {
+						return flatErr
+					}
+					continue
+				}
+			}
+
 			if unmatchedErr := handleUnmatchedMapEntry(d, string(keyBytes), i, count, hasSize, &unmatchedMapKeys); unmatchedErr != nil {
 				return unmatchedErr
 			}
@@ -3027,7 +3060,18 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 				}
 			}
 
-			// No matching struct field found.
+			// No matching struct field found. Route the entry into a flatten
+			// embedded map when one accepts integer keys.
+			if len(flatFlds) > 0 {
+				routed, flatErr := d.routeFlatMapEntry(v, flatFlds, reflect.ValueOf(nameAsInt), nameAsInt, i, count, hasSize, &unmatchedMapKeys)
+				if routed {
+					if flatErr != nil {
+						return flatErr
+					}
+					continue
+				}
+			}
+
 			if unmatchedErr := handleUnmatchedMapEntry(d, nameAsInt, i, count, hasSize, &unmatchedMapKeys); unmatchedErr != nil {
 				return unmatchedErr
 			}

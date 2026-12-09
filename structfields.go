@@ -21,6 +21,16 @@ type field struct {
 	tagged    bool         // used to choose dominant field (at the same level tagged fields dominate untagged fields)
 	omitEmpty bool         // used to skip empty field
 	omitZero  bool         // used to skip zero field
+	// flatten marks a map field whose key-value pairs are encoded directly
+	// into the enclosing struct's CBOR map (and decoded back into the map)
+	// instead of being wrapped in a nested map. It is set by the "flatten"
+	// (also accepted as "flat" or "inline") cbor tag option.
+	flatten bool
+	// embeddedMap marks an anonymous embedded field whose type (after
+	// dereferencing pointers) is a map. Such fields are eligible for
+	// flattening when the struct-level "flatten" option or the
+	// FlattenEmbeddedMaps encoding/decoding option is enabled.
+	embeddedMap bool
 }
 
 type fields []*field
@@ -33,6 +43,11 @@ type encodingField struct {
 	ef                 encodeFunc
 	ief                isEmptyFunc
 	izf                isZeroFunc
+	// flatKeyEF and flatValEF encode the keys and values of a flatten map
+	// field's entries. They are populated only for fields that can be
+	// flattened (explicit "flatten" tag or anonymous embedded map).
+	flatKeyEF encodeFunc
+	flatValEF encodeFunc
 }
 
 type encodingFields []*encodingField
@@ -196,7 +211,7 @@ func appendFields(
 
 		// Parse field tag options
 		var tagFieldName string
-		var omitempty, omitzero, keyasint bool
+		var omitempty, omitzero, keyasint, flatten bool
 		for j := 0; tag != ""; j++ {
 			var token string
 			before, after, ok := strings.Cut(tag, ",")
@@ -215,6 +230,10 @@ func appendFields(
 					omitzero = true
 				case "keyasint":
 					keyasint = true
+				case "flatten", "flat", "inline", "flattenmap", "flatmap":
+					// Flatten the map's entries into the enclosing struct map.
+					// Several spellings are accepted as aliases.
+					flatten = true
 				}
 			}
 		}
@@ -228,15 +247,22 @@ func appendFields(
 		copy(fIdx, idx)
 		fIdx[len(fIdx)-1] = i
 
+		// An anonymous embedded field of map type (possibly behind pointers)
+		// is a candidate for flat embedding via the struct-level option or the
+		// FlattenEmbeddedMaps mode option.
+		embeddedMap := f.Anonymous && ft.Kind() == reflect.Map
+
 		if !f.Anonymous || ft.Kind() != reflect.Struct || tagFieldName != "" {
 			flds = append(flds, &field{
-				name:      fieldName,
-				idx:       fIdx,
-				typ:       f.Type,
-				omitEmpty: omitempty,
-				omitZero:  omitzero,
-				keyAsInt:  keyasint,
-				tagged:    tagged})
+				name:        fieldName,
+				idx:         fIdx,
+				typ:         f.Type,
+				omitEmpty:   omitempty,
+				omitZero:    omitzero,
+				keyAsInt:    keyasint,
+				tagged:      tagged,
+				flatten:     flatten,
+				embeddedMap: embeddedMap})
 		} else {
 			if nTypes == nil {
 				nTypes = make(map[reflect.Type][][]int)

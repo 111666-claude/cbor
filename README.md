@@ -40,7 +40,7 @@ Codec passed multiple confidential security assessments in 2022.  No vulnerabili
 
 __🗜️&nbsp; Data Size__
 
-Struct tag options (`toarray`, `keyasint`, `omitempty`, `omitzero`) and field tag "-" automatically reduce size of encoded structs. Encoding optionally shrinks float64→32→16 when values fit.
+Struct tag options (`toarray`, `keyasint`, `omitempty`, `omitzero`, `flatten`) and field tag "-" automatically reduce size of encoded structs or flatten embedded maps. Encoding optionally shrinks float64→32→16 when values fit.
 
 __:jigsaw:&nbsp; Usability__
 
@@ -163,10 +163,47 @@ We can write less code by using struct tag options:
 - `keyasint`: encode field names as integers (decode back to original struct)
 - `omitempty`: omit empty field when encoding
 - `omitzero`: omit zero-value field when encoding
+- `flatten`: merge an anonymously embedded map's entries into the struct's CBOR map (opt-in)
 
 As a special case, struct field tag "-" omits the field.
 
 NOTE: When a struct uses `toarray`, the encoder will ignore `omitempty` and `omitzero` to prevent position of encoded array elements from changing. This allows decoder to match encoded elements to their Go struct field.
+
+#### Flat Embedded Maps
+
+A struct with fixed fields and an anonymously embedded map is normally encoded as a CBOR map containing the fixed fields plus one nested map under the embedded type's name:
+
+```Go
+type Attributes map[string]int
+
+type Record struct {
+	ID int `cbor:"id"`
+	Attributes // encoded as {"id": 7, "Attributes": {"a": 1, "b": 2}}
+}
+```
+
+Add the `flatten` option to the embedded map field to merge its entries into the same CBOR map as the fixed fields, producing a single-layer map that interoperates with flat key-value protocols:
+
+```Go
+type Record struct {
+	ID int `cbor:"id"`
+	Attributes `cbor:",flatten"` // encoded as {"id": 7, "a": 1, "b": 2}
+}
+
+b, _ := cbor.Marshal(Record{ID: 7, Attributes: Attributes{"a": 1, "b": 2}})
+// b = a3 62 69 64 07 61 61 01 61 62 02  (map with 3 pairs: id=7, a=1, b=2)
+
+var r Record
+_ = cbor.Unmarshal(b, &r) // r.ID == 7, r.Attributes == {"a": 1, "b": 2}
+```
+
+Empty and nil maps contribute no entries; pointer-to-map embedded fields are also supported. If a flattened map contains a key whose CBOR encoding duplicates a fixed field key (or another flattened key), `Marshal` returns a deterministic error instead of emitting a map with duplicate keys.
+
+The same opt-in is available at other scopes:
+- struct-wide: tag the special `_` field with `cbor:",flatten"` to flatten every anonymous embedded map;
+- mode-wide: set `EncOptions.FlattenEmbeddedMaps` (encoding) and `DecOptions.FlattenEmbeddedMaps` (decoding) for tag-less embedded maps.
+
+The default wire format is unchanged: without any `flatten` opt-in, embedded maps are still encoded as nested maps.
 
 ![alt text](https://github.com/fxamacker/images/raw/master/cbor/v2.3.0/cbor_struct_tags_api.svg?sanitize=1 "CBOR API and Go Struct Tags")
 

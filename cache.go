@@ -135,6 +135,9 @@ type decodingStructType struct {
 	fieldIndicesByIntKey map[int64]int  // Only populated if toArray is false
 	err                  error
 	toArray              bool
+	// flattenStructOption is true if the special "_" field's cbor tag requests
+	// flat embedding of anonymous embedded maps.
+	flattenStructOption bool
 }
 
 func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
@@ -154,10 +157,17 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 		decodingStructTypeCache.Store(t, structType)
 		return nil, err
 	}
+	flattenStructOption := hasFlattenStructOption(structOptions)
+	arrayShape := hasToArray || hasToIndefArray
+	if err := validateFlattenFields(t, flds, arrayShape); err != nil {
+		structType := &decodingStructType{err: err}
+		decodingStructTypeCache.Store(t, structType)
+		return nil, err
+	}
 	// Both options describe a struct laid out as a CBOR array. The decoder
 	// accepts definite- and indefinite-length arrays interchangeably, so
 	// the same code path serves both options.
-	if hasToArray || hasToIndefArray {
+	if arrayShape {
 		return getDecodingStructToArrayType(t, flds)
 	}
 
@@ -213,6 +223,7 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 		fields:               decFlds,
 		fieldIndicesByName:   fieldIndicesByName,
 		fieldIndicesByIntKey: fieldIndicesByIntKey,
+		flattenStructOption:  flattenStructOption,
 	}
 	decodingStructTypeCache.Store(t, structType)
 	return structType, nil
@@ -255,6 +266,9 @@ type encodingStructType struct {
 	err                error
 	toArray            bool // True iff the struct declares the `toarray` option
 	toIndefArray       bool // True iff the struct declares the `toindefarray` option
+	// flattenStructOption is true if the special "_" field's cbor tag requests
+	// flat embedding of anonymous embedded maps.
+	flattenStructOption bool
 }
 
 func (st *encodingStructType) getFields(em *encMode) encodingFields {
@@ -296,7 +310,14 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 		encodingStructTypeCache.Store(t, structType)
 		return nil, err
 	}
-	if hasToArray || hasToIndefArray {
+	flattenStructOption := hasFlattenStructOption(structOptions)
+	arrayShape := hasToArray || hasToIndefArray
+	if err := validateFlattenFields(t, flds, arrayShape); err != nil {
+		structType := &encodingStructType{err: err}
+		encodingStructTypeCache.Store(t, structType)
+		return nil, err
+	}
+	if arrayShape {
 		return getEncodingStructToArrayType(t, flds, hasToArray, hasToIndefArray)
 	}
 
@@ -316,6 +337,21 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 			structType := &encodingStructType{err: &UnsupportedTypeError{t}}
 			encodingStructTypeCache.Store(t, structType)
 			return nil, structType.err
+		}
+
+		// Precompute key/value encoders for fields that can be flattened
+		// (explicit "flatten" tag or anonymous embedded map). The active
+		// opt-in (tag, struct option, or mode option) is decided per encode.
+		if f.flatten || f.embeddedMap {
+			if mapType, ok := flattenMapType(f.typ); ok {
+				ef.flatKeyEF, _, _ = getEncodeFunc(mapType.Key())
+				ef.flatValEF, _, _ = getEncodeFunc(mapType.Elem())
+				if ef.flatKeyEF == nil || ef.flatValEF == nil {
+					structType := &encodingStructType{err: &UnsupportedTypeError{t}}
+					encodingStructTypeCache.Store(t, structType)
+					return nil, structType.err
+				}
+			}
 		}
 
 		// Encode field name
@@ -379,10 +415,11 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 	}
 
 	structType := &encodingStructType{
-		fields:             encFlds,
-		bytewiseFields:     bytewiseFields,
-		lengthFirstFields:  lengthFirstFields,
-		omitEmptyFieldsIdx: omitEmptyIdx,
+		fields:              encFlds,
+		bytewiseFields:      bytewiseFields,
+		lengthFirstFields:   lengthFirstFields,
+		omitEmptyFieldsIdx:  omitEmptyIdx,
+		flattenStructOption: flattenStructOption,
 	}
 
 	encodingStructTypeCache.Store(t, structType)

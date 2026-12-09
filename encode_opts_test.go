@@ -387,6 +387,7 @@ func TestEncOptions(t *testing.T) {
 		BinaryMarshaler:         BinaryMarshalerNone,
 		TextMarshaler:           TextMarshalerTextString,
 		JSONMarshalerTranscoder: stubTranscoder{},
+		FlattenEmbeddedMaps:     true,
 	}
 	ov := reflect.ValueOf(opts1)
 	for i := range ov.NumField() {

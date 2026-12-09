@@ -635,6 +635,22 @@ type EncOptions struct {
 
 	// ToIndefArrayStructTag specifies whether the `toindefarray` struct tag option is honored.
 	ToIndefArrayStructTag ToIndefArrayStructTagMode
+
+	// FlattenEmbeddedMaps specifies whether anonymous embedded map fields are
+	// flattened into the enclosing struct's CBOR map instead of being encoded
+	// as a nested map under the embedded field's name.
+	//
+	// When false (default), the wire format is unchanged: an anonymous embedded
+	// map is encoded as a named nested map. When true, every anonymous embedded
+	// map (a named map type embedded directly or through a pointer) contributes
+	// its key-value pairs directly to the struct map, alongside the fixed
+	// fields. A map key whose encoded CBOR key duplicates a fixed field key or
+	// another flattened key causes Marshal to return an error.
+	//
+	// The per-field `flatten` cbor tag option (also accepted as `flat` and
+	// `inline`) and the struct-level `_` field tag option `flatten` enable the
+	// same behavior for selected fields/structs without setting this option.
+	FlattenEmbeddedMaps bool
 }
 
 // CanonicalEncOptions returns EncOptions for "Canonical CBOR" encoding,
@@ -870,6 +886,7 @@ func (opts EncOptions) encMode() (*encMode, error) { //nolint:gocritic // ignore
 		textMarshaler:             opts.TextMarshaler,
 		jsonMarshalerTranscoder:   opts.JSONMarshalerTranscoder,
 		toIndefArrayStructTag:     opts.ToIndefArrayStructTag,
+		flattenEmbeddedMaps:       opts.FlattenEmbeddedMaps,
 	}
 	return &em, nil
 }
@@ -937,6 +954,7 @@ type encMode struct {
 	textMarshaler             TextMarshalerMode
 	jsonMarshalerTranscoder   Transcoder
 	toIndefArrayStructTag     ToIndefArrayStructTagMode
+	flattenEmbeddedMaps       bool
 }
 
 var defaultEncMode, _ = EncOptions{}.encMode()
@@ -1032,6 +1050,7 @@ func (em *encMode) EncOptions() EncOptions {
 		TextMarshaler:           em.textMarshaler,
 		JSONMarshalerTranscoder: em.jsonMarshalerTranscoder,
 		ToIndefArrayStructTag:   em.toIndefArrayStructTag,
+		FlattenEmbeddedMaps:     em.flattenEmbeddedMaps,
 	}
 }
 
@@ -1587,6 +1606,26 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 		start = rand.Intn(len(flds)) //nolint:gosec // Don't need a CSPRNG for deck cutting.
 	}
 
+	// When the struct has active flatten maps, keep the set of encoded key
+	// bytes already represented in the merged map. It is seeded with every
+	// struct field's key (fixed fields and flatten field wrapper names) so a
+	// flattened map key that duplicates one of them is reported as a
+	// deterministic error instead of producing a map with duplicate keys.
+	hasActiveFlat := false
+	for _, f := range structType.fields {
+		if flattenActive(&f.field, structType.flattenStructOption, em.flattenEmbeddedMaps) {
+			hasActiveFlat = true
+			break
+		}
+	}
+	var flatKeySet map[string]struct{}
+	if hasActiveFlat {
+		flatKeySet = make(map[string]struct{}, len(structType.fields))
+		for _, f := range structType.fields {
+			flatKeySet[string(effectiveStructKeyBytes(f, em))] = struct{}{}
+		}
+	}
+
 	dst = em.appendTagBytes(dst, v)
 
 	// Encode head with struct field count.
@@ -1632,6 +1671,17 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 			}
 		}
 
+		if flattenActive(&f.field, structType.flattenStructOption, em.flattenEmbeddedMaps) {
+			// Merge the embedded map's entries directly into this struct map.
+			var flatPairs int
+			dst, flatPairs, err = encodeFlatFieldEntries(dst, em, f, fv, flatKeySet, v.Type())
+			if err != nil {
+				return dst, err
+			}
+			kvCount += flatPairs
+			continue
+		}
+
 		if !f.keyAsInt && em.fieldName == FieldNameToByteString {
 			dst = append(dst, f.cborNameByteString...)
 		} else { // int or text string
@@ -1650,29 +1700,38 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 		return dst, nil
 	}
 
-	// Overwrite the bytes that were reserved for the head before encoding the map entries.
-	var actualHeadLen int
-	{
-		headbuf := dst[headBeginOffset : headBeginOffset : headBeginOffset+encodedHeadLen]
-		headbuf = appendHead(headbuf, byte(cborTypeMap), uint64(kvCount))
-		actualHeadLen = len(headbuf)
-	}
+	// Rewrite the map head with the actual number of encoded pairs. The head
+	// was reserved using the number of struct fields, but flatten fields can
+	// contribute a variable number of pairs, so the final count may be smaller
+	// (omitted fields/empty maps) or larger (flatten map with many entries)
+	// than the reserved count.
+	correctHead := appendHead(make([]byte, 0, encodedHeadLen), byte(cborTypeMap), uint64(kvCount))
+	actualHeadLen := len(correctHead)
 
 	if actualHeadLen == encodedHeadLen {
-		// The bytes reserved for the encoded head were exactly the right size, so the
-		// encoded entries are already in their final positions.
+		// The reserved head had exactly the right width; overwrite it in place.
+		copy(dst[headBeginOffset:headBeginOffset+encodedHeadLen], correctHead)
 		return dst, nil
 	}
 
-	// We reserved more bytes than needed for the encoded head, based on the number of fields
-	// encoded. The encoded entries are offset to the right by the number of excess reserved
-	// bytes. Shift the entries left to remove the gap.
-	excessReservedBytes := encodedHeadLen - actualHeadLen
-	copy(dst[kvBeginOffset-excessReservedBytes:len(dst)-excessReservedBytes], dst[kvBeginOffset:])
+	if actualHeadLen < encodedHeadLen {
+		// The new head is shorter: write it at the head offset and shift the
+		// encoded entries left over the unused reserved head bytes.
+		copy(dst[headBeginOffset:headBeginOffset+actualHeadLen], correctHead)
+		excessReservedBytes := encodedHeadLen - actualHeadLen
+		copy(dst[kvBeginOffset-excessReservedBytes:], dst[kvBeginOffset:])
 
-	// After shifting, the excess bytes are at the end of the output buffer and they are
-	// garbage.
-	dst = dst[:len(dst)-excessReservedBytes]
+		// The excess bytes at the end of the output buffer are garbage.
+		dst = dst[:len(dst)-excessReservedBytes]
+		return dst, nil
+	}
+
+	// The new head is longer than the reserved one (possible only when flatten
+	// fields add enough pairs to widen the head argument). Insert the extra
+	// head bytes immediately before the entries and write the complete head.
+	growHeadBytes := actualHeadLen - encodedHeadLen
+	dst = slices.Insert(dst, kvBeginOffset, make([]byte, growHeadBytes)...)
+	copy(dst[headBeginOffset:headBeginOffset+actualHeadLen], correctHead)
 	return dst, nil
 }
 
