@@ -475,11 +475,19 @@ func TestDecOptions(t *testing.T) {
 		BinaryUnmarshaler:         BinaryUnmarshalerNone,
 		TextUnmarshaler:           TextUnmarshalerTextString,
 		JSONUnmarshalerTranscoder: stubTranscoder{},
+		TypedArray:                TypedArrayBigEndian,
 	}
 	ov := reflect.ValueOf(opts1)
 	for i := range ov.NumField() {
 		fv := ov.Field(i)
 		if fv.IsZero() {
+			// TypedArrayEndian, UintTypedArray, TypedArrays, Uint16TypedArray,
+			// and Uint32TypedArray are compatibility aliases for TypedArray;
+			// the primary TypedArray field is set above and round-trips.
+			switch ov.Type().Field(i).Name {
+			case "TypedArrayEndian", "UintTypedArray", "TypedArrays", "Uint16TypedArray", "Uint32TypedArray":
+				continue
+			}
 			t.Errorf("options field %q is unset or set to the zero value for its type", ov.Type().Field(i).Name)
 		}
 	}

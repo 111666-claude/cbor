@@ -927,6 +927,46 @@ type DecOptions struct {
 	// implement json.Unmarshaler but do not also implement cbor.Unmarshaler. If nil, decoding
 	// behavior is not influenced by whether or not a type implements json.Unmarshaler.
 	JSONUnmarshalerTranscoder Transcoder
+
+	// TypedArray enables opt-in decoding of RFC 8746 unsigned 16/32-bit typed-array
+	// tags. When set to TypedArrayDisabled (the default), tags 65/66/69/70 are
+	// handled as ordinary CBOR tags and decoding their byte-string content into
+	// []uint16 or []uint32 returns a type error, matching the historical behavior.
+	//
+	// When set to any non-disabled mode, tag 65 (uint16, big-endian), tag 66
+	// (uint32, big-endian), tag 69 (uint16, little-endian), and tag 70
+	// (uint32, little-endian) enclosing a CBOR byte string are decoded into
+	// []uint16 or []uint32 when the destination is any or an empty interface,
+	// or into a matching []uint16/[]uint32 slice or equal-length
+	// [N]uint16/[N]uint32 array. The byte order is taken from the tag, so both
+	// endiannesses are accepted. A payload length that is not a multiple of the
+	// element width returns *TypedArrayLengthError.
+	//
+	// The mode value only selects the preferred order for the shared option
+	// surface; decoding always recognizes both endiannesses. Use
+	// EncOptions.TypedArray to control typed-array encoding.
+	TypedArray TypedArrayMode
+
+	// TypedArrayEndian is an alias for TypedArray, provided for callers that
+	// prefer endian-specific terminology.
+	TypedArrayEndian TypedArrayMode
+
+	// UintTypedArray is an alias for TypedArray, provided for callers that
+	// name the feature after the unsigned integer element types.
+	UintTypedArray TypedArrayMode
+
+	// TypedArrays enables RFC 8746 unsigned 16/32-bit typed-array decoding
+	// when true. It is a boolean alias for setting TypedArray to a non-disabled
+	// mode.
+	TypedArrays bool
+
+	// Uint16TypedArray enables decoding of uint16 typed-array tags (65/69)
+	// when true. It is a boolean alias for the TypedArray option.
+	Uint16TypedArray bool
+
+	// Uint32TypedArray enables decoding of uint32 typed-array tags (66/70)
+	// when true. It is a boolean alias for the TypedArray option.
+	Uint32TypedArray bool
 }
 
 // DecMode returns DecMode with immutable options and no tags (safe for concurrency).
@@ -954,7 +994,6 @@ func (opts DecOptions) validForTags(tags TagSet) error { //nolint:gocritic // ig
 				return fmt.Errorf("cbor: DecMode with ByteStringToString set to ByteStringToStringAllowedWithExpectedLaterEncoding or non-default ByteStringExpectedFormat treats tag %d as built-in and conflicts with the provided TagSet's registration of %v", tagNum, rt)
 			}
 		}
-
 	}
 	return nil
 }
@@ -1125,6 +1164,11 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		return nil, invalidDecOptionError("TextUnmarshaler", int(opts.TextUnmarshaler))
 	}
 
+	typedArrayMode, err := resolveDecTypedArrayMode(opts)
+	if err != nil {
+		return nil, err
+	}
+
 	dm := decMode{
 		dupMapKey:                 opts.DupMapKey,
 		timeTag:                   opts.TimeTag,
@@ -1154,6 +1198,7 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		binaryUnmarshaler:         opts.BinaryUnmarshaler,
 		textUnmarshaler:           opts.TextUnmarshaler,
 		jsonUnmarshalerTranscoder: opts.JSONUnmarshalerTranscoder,
+		typedArray:                typedArrayMode,
 	}
 
 	dm.wellformedSyntaxMode = newWellformedSyntaxMode(&dm)
@@ -1293,6 +1338,7 @@ type decMode struct {
 	binaryUnmarshaler         BinaryUnmarshalerMode
 	textUnmarshaler           TextUnmarshalerMode
 	jsonUnmarshalerTranscoder Transcoder
+	typedArray                TypedArrayMode
 
 	// wellformedSyntaxMode is used for wellformedness syntax and resource limitation checks.
 	// wellformedSyntaxMode has all user configured resource limitations (maxNestedLevels,
@@ -1343,6 +1389,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		BinaryUnmarshaler:         dm.binaryUnmarshaler,
 		TextUnmarshaler:           dm.textUnmarshaler,
 		JSONUnmarshalerTranscoder: dm.jsonUnmarshalerTranscoder,
+		TypedArray:                dm.typedArray,
 	}
 }
 
@@ -1725,6 +1772,20 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 
 	case cborTypeTag:
 		_, _, tagNum := d.readHead()
+
+		// Opt-in RFC 8746 unsigned 16/32-bit typed arrays for typed destinations
+		// ([]uint16/[]uint32 or matching fixed arrays). If the destination type
+		// doesn't match the tagged element width, fall through to the ordinary
+		// tag-stripping decode path so behavior for []byte and other types is
+		// unchanged.
+		if d.dm.typedArray != TypedArrayDisabled {
+			if el, ok := typedArrayElementForTag(tagNum); ok && d.nextCBORType() == cborTypeByteString {
+				if width, ok := uintTypedArrayTypeWidth(v.Type()); ok && width == el.width {
+					return d.fillUintTypedArray(v, tagNum, el)
+				}
+			}
+		}
+
 		switch tagNum {
 		case tagNumUnsignedBignum:
 			// Bignum (tag 2) can be decoded to uint, int, float, slice, array, or big.Int.
@@ -2020,7 +2081,8 @@ func (d *decoder) checkNextCBORDataForRegisteredItem(tagItem *tagItem, tInfo *ty
 			err = &UnmarshalTypeError{
 				CBORType: t.String(),
 				GoType:   tInfo.typ.String(),
-				errorMsg: "expect CBOR tag value"}
+				errorMsg: "expect CBOR tag value",
+			}
 		}
 		return
 	}
@@ -2166,7 +2228,7 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 
 	case cborTypeByteString:
 		b, copied := d.parseByteString()
-		var effectiveByteStringType = d.dm.defaultByteStringType
+		effectiveByteStringType := d.dm.defaultByteStringType
 		if effectiveByteStringType == nil {
 			effectiveByteStringType = typeByteSlice
 		}
@@ -2219,6 +2281,29 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 		tagOff := d.off
 		_, _, tagNum := d.readHead()
 		contentOff := d.off
+
+		// Opt-in RFC 8746 unsigned 16/32-bit typed arrays. Only handle the
+		// tag when its content is a byte string; otherwise fall through to the
+		// ordinary tag handling below (nested tags, registered tags, etc.).
+		if d.dm.typedArray != TypedArrayDisabled {
+			if el, ok := typedArrayElementForTag(tagNum); ok && d.nextCBORType() == cborTypeByteString {
+				// An explicit TagSet registration for this tag number takes
+				// precedence over the built-in typed-array interpretation,
+				// matching parseToValue's registered-tag handling.
+				registered := d.dm.tags != nil && d.dm.tags.getDecTypeFromTagNum([]uint64{tagNum}) != nil
+				if !registered {
+					b, _ := d.parseByteString()
+					if len(b)%el.width != 0 {
+						return nil, &TypedArrayLengthError{
+							TagNum:        tagNum,
+							PayloadLength: len(b),
+							ElementWidth:  el.width,
+						}
+					}
+					return decodeUintTypedArrayBytes(b, el), nil
+				}
+			}
+		}
 
 		switch tagNum {
 		case tagNumRFC3339Time, tagNumEpochTime:

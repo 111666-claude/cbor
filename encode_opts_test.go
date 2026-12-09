@@ -387,6 +387,7 @@ func TestEncOptions(t *testing.T) {
 		BinaryMarshaler:         BinaryMarshalerNone,
 		TextMarshaler:           TextMarshalerTextString,
 		JSONMarshalerTranscoder: stubTranscoder{},
+		TypedArray:              TypedArrayBigEndian,
 	}
 	ov := reflect.ValueOf(opts1)
 	for i := range ov.NumField() {
@@ -404,6 +405,11 @@ func TestEncOptions(t *testing.T) {
 				// separately since the non-zero value (ToIndefArrayStructTagAllowed)
 				// is incompatible with IndefLengthForbidden, which is the non-zero
 				// value used by IndefLength above.
+				continue
+			}
+			// TypedArrayEndian, UintTypedArray, and TypedArrays are compatibility
+			// aliases for the primary TypedArray field, which is set above.
+			if fn == "TypedArrayEndian" || fn == "UintTypedArray" || fn == "TypedArrays" {
 				continue
 			}
 			t.Errorf("options field %q is unset or set to the zero value for its type", fn)

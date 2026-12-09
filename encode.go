@@ -635,6 +635,35 @@ type EncOptions struct {
 
 	// ToIndefArrayStructTag specifies whether the `toindefarray` struct tag option is honored.
 	ToIndefArrayStructTag ToIndefArrayStructTagMode
+
+	// TypedArray enables opt-in RFC 8746 unsigned 16/32-bit typed-array encoding
+	// of []uint16/[]uint32 and matching fixed-size arrays ([N]uint16/[N]uint32,
+	// including named types). TypedArrayDisabled (the default) keeps the historical
+	// wire format: uint slices and arrays are encoded as CBOR arrays
+	// (e.g. []uint16{1,256} encodes as 82 01 19 0100).
+	//
+	// TypedArrayBigEndian emits the packed big-endian byte string wrapped in
+	// tag 65 for uint16 (d8 41 ...) and tag 66 for uint32 (d8 42 ...).
+	// TypedArrayLittleEndian emits tag 69 for uint16 (d8 45 ...) and tag 70
+	// for uint32 (d8 46 ...) with little-endian bytes.
+	//
+	// Decoding of tags 65/66/69/70 is controlled independently by
+	// DecOptions.TypedArray; the decoder accepts both endiannesses when enabled.
+	// This option is incompatible with TagsMd set to TagsForbidden because the
+	// output contains CBOR tags.
+	TypedArray TypedArrayMode
+
+	// TypedArrayEndian is an alias for TypedArray, provided for callers that
+	// prefer endian-specific terminology.
+	TypedArrayEndian TypedArrayMode
+
+	// UintTypedArray is an alias for TypedArray, provided for callers that
+	// name the feature after the unsigned integer element types.
+	UintTypedArray TypedArrayMode
+
+	// TypedArrays enables typed-array encoding when true. It is a boolean
+	// alias for TypedArray set to TypedArrayBigEndian.
+	TypedArrays bool
 }
 
 // CanonicalEncOptions returns EncOptions for "Canonical CBOR" encoding,
@@ -848,6 +877,13 @@ func (opts EncOptions) encMode() (*encMode, error) { //nolint:gocritic // ignore
 	if opts.IndefLength == IndefLengthForbidden && opts.ToIndefArrayStructTag == ToIndefArrayStructTagAllowed {
 		return nil, conflictingEncOptionsError("ToIndefArrayStructTag", "ToIndefArrayStructTagAllowed", "IndefLength is IndefLengthForbidden")
 	}
+	typedArrayMode, err := resolveEncTypedArrayMode(opts)
+	if err != nil {
+		return nil, err
+	}
+	if opts.TagsMd == TagsForbidden && typedArrayMode != TypedArrayDisabled {
+		return nil, tagsForbiddenEncOptionError("TypedArray is not TypedArrayDisabled")
+	}
 	em := encMode{
 		sort:                      opts.Sort,
 		shortestFloat:             opts.ShortestFloat,
@@ -870,6 +906,7 @@ func (opts EncOptions) encMode() (*encMode, error) { //nolint:gocritic // ignore
 		textMarshaler:             opts.TextMarshaler,
 		jsonMarshalerTranscoder:   opts.JSONMarshalerTranscoder,
 		toIndefArrayStructTag:     opts.ToIndefArrayStructTag,
+		typedArray:                typedArrayMode,
 	}
 	return &em, nil
 }
@@ -937,6 +974,7 @@ type encMode struct {
 	textMarshaler             TextMarshalerMode
 	jsonMarshalerTranscoder   Transcoder
 	toIndefArrayStructTag     ToIndefArrayStructTagMode
+	typedArray                TypedArrayMode
 }
 
 var defaultEncMode, _ = EncOptions{}.encMode()
@@ -1032,6 +1070,7 @@ func (em *encMode) EncOptions() EncOptions {
 		TextMarshaler:           em.textMarshaler,
 		JSONMarshalerTranscoder: em.jsonMarshalerTranscoder,
 		ToIndefArrayStructTag:   em.toIndefArrayStructTag,
+		TypedArray:              em.typedArray,
 	}
 }
 
@@ -1136,9 +1175,11 @@ func putEncodeBuffer(bp *[]byte) {
 	encodeBufferPool.Put(bp)
 }
 
-type encodeFunc func(dst []byte, em *encMode, v reflect.Value) ([]byte, error)
-type isEmptyFunc func(em *encMode, v reflect.Value) (empty bool, err error)
-type isZeroFunc func(em *encMode, v reflect.Value) (zero bool, err error)
+type (
+	encodeFunc  func(dst []byte, em *encMode, v reflect.Value) ([]byte, error)
+	isEmptyFunc func(em *encMode, v reflect.Value) (empty bool, err error)
+	isZeroFunc  func(em *encMode, v reflect.Value) (zero bool, err error)
+)
 
 func encode(dst []byte, em *encMode, v reflect.Value) ([]byte, error) {
 	if !v.IsValid() {
@@ -2333,9 +2374,15 @@ func newEncodeFunc(t reflect.Type, newEncodeFuncs map[reflect.Type]*inProgressEn
 		if t.Elem().Kind() == reflect.Uint8 {
 			return encodeByteSlice, isEmptySlice, getIsZeroFunc(t)
 		}
+		if width, ok := uintTypedArrayTypeWidth(t); ok {
+			return newUintTypedArrayEncodeFunc(t, width, newEncodeFuncs), isEmptySlice, getIsZeroFunc(t)
+		}
 		fallthrough
 
 	case reflect.Array:
+		if width, ok := uintTypedArrayTypeWidth(t); ok {
+			return newUintTypedArrayEncodeFunc(t, width, newEncodeFuncs), isEmptySlice, getIsZeroFunc(t)
+		}
 		f := getEncodeFuncWithNewEncodeFuncs(t.Elem(), newEncodeFuncs)
 		if f == nil {
 			return nil, nil, nil
