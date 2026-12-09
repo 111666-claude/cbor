@@ -1259,6 +1259,10 @@ type DecMode interface {
 	// NewDecoder returns a new decoder that reads from r using dm DecMode.
 	NewDecoder(r io.Reader) *Decoder
 
+	// NewTokenReader returns a new token reader that reads CBOR tokens
+	// (events) from r using dm DecMode.
+	NewTokenReader(r io.Reader) *TokenReader
+
 	// DecOptions returns user specified options used to create this DecMode.
 	DecOptions() DecOptions
 }
