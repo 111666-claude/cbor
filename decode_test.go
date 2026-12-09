@@ -6290,6 +6290,398 @@ func TestIntDecConvertSignedOrError(t *testing.T) {
 	}
 }
 
+func TestIntDecConvertJSONNumber(t *testing.T) {
+	dm := mustDecMode(t, DecOptions{IntDec: IntDecConvertJSONNumber})
+
+	// 2^53 + 1: exact in json.Number, but loses precision via float64.
+	const twoPow53Plus1 = uint64(9007199254740993)
+
+	t.Run("2^53+1 is exact json.Number in new mode, uint64 in default mode", func(t *testing.T) {
+		data := mustMarshal(t, defaultEncMode, twoPow53Plus1)
+
+		// New explicit integer conversion mode.
+		var vJSON any
+		err := unmarshalWithDM(t, dm, data, &vJSON)
+		checkUnmarshal(t, "dm.Unmarshal", vJSON, err, json.Number("9007199254740993"))
+		if _, ok := vJSON.(json.Number); !ok {
+			t.Fatalf("new mode = %T, want json.Number", vJSON)
+		}
+
+		// Default mode unchanged: the same CBOR integer decodes to uint64.
+		var vDefault any
+		err = unmarshal(t, data, &vDefault)
+		checkUnmarshal(t, "Unmarshal", vDefault, err, uint64(twoPow53Plus1))
+		if _, ok := vDefault.(uint64); !ok {
+			t.Fatalf("default mode = %T, want uint64", vDefault)
+		}
+
+		// The json.Number text must differ from what float64 would round to:
+		// float64(2^53+1) rounds to 2^53 (9007199254740992).
+		if got := uint64(float64(twoPow53Plus1)); got != 9007199254740992 {
+			t.Fatalf("test setup error: float64(2^53+1) = %d, want 9007199254740992", got)
+		}
+	})
+
+	testCases := []struct {
+		name    string
+		data    []byte
+		wantObj any
+	}{
+		{
+			name:    "CBOR zero",
+			data:    mustHexDecode("00"),
+			wantObj: json.Number("0"),
+		},
+		{
+			name:    "CBOR positive small int",
+			data:    mustHexDecode("1864"), // 100
+			wantObj: json.Number("100"),
+		},
+		{
+			name:    "CBOR positive int max uint64",
+			data:    mustHexDecode("1bffffffffffffffff"), // math.MaxUint64
+			wantObj: json.Number("18446744073709551615"),
+		},
+		{
+			name:    "CBOR positive int 2^53+1",
+			data:    mustMarshal(t, defaultEncMode, twoPow53Plus1),
+			wantObj: json.Number("9007199254740993"),
+		},
+		{
+			name:    "CBOR negative small int",
+			data:    mustHexDecode("3903e7"), // -1000
+			wantObj: json.Number("-1000"),
+		},
+		{
+			name:    "CBOR negative int min int64",
+			data:    mustHexDecode("3b7fffffffffffffff"), // math.MinInt64
+			wantObj: json.Number("-9223372036854775808"),
+		},
+		{
+			name:    "CBOR negative int overflows int64",
+			data:    mustHexDecode("3b8000000000000000"), // math.MinInt64-1
+			wantObj: json.Number("-9223372036854775809"),
+		},
+		{
+			name:    "CBOR negative int min representable",
+			data:    mustHexDecode("3bffffffffffffffff"), // -18446744073709551616
+			wantObj: json.Number("-18446744073709551616"),
+		},
+		{
+			name:    "CBOR unsigned bignum",
+			data:    mustHexDecode("c249010000000000000000"), // 2(18446744073709551616)
+			wantObj: json.Number("18446744073709551616"),
+		},
+		{
+			name:    "CBOR unsigned bignum larger than 64 bits",
+			data:    mustHexDecode("c24d01000000000000000000000000"), // 2(2^96)
+			wantObj: json.Number("79228162514264337593543950336"),
+		},
+		{
+			name:    "CBOR negative bignum",
+			data:    mustHexDecode("c349010000000000000000"), // 3(-18446744073709551617)
+			wantObj: json.Number("-18446744073709551617"),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var v any
+			err := unmarshalWithDM(t, dm, tc.data, &v)
+			checkUnmarshal(t, "dm.Unmarshal", v, err, tc.wantObj)
+
+			// The result must be json.Number holding exact decimal text, never a
+			// float64-rounded value.
+			n, ok := v.(json.Number)
+			if !ok {
+				t.Fatalf("dm.Unmarshal = %T, want json.Number", v)
+			}
+			if string(n) != string(tc.wantObj.(json.Number)) {
+				t.Errorf("json.Number = %q, want %q", n, tc.wantObj)
+			}
+		})
+	}
+}
+
+func TestIntDecConvertJSONNumberInContainers(t *testing.T) {
+	dm := mustDecMode(t, DecOptions{IntDec: IntDecConvertJSONNumber})
+
+	t.Run("nested array and map", func(t *testing.T) {
+		// [1, -2, {"k": 3, "neg": -9223372036854775809}, [2^53+1, 2(-18446744073709551617)]]
+		data := mustHexDecode("840121a2616b03636e65673b8000000000000000821b0020000000000001c349010000000000000000")
+		want := []any{
+			json.Number("1"),
+			json.Number("-2"),
+			map[any]any{
+				"k":   json.Number("3"),
+				"neg": json.Number("-9223372036854775809"),
+			},
+			[]any{
+				json.Number("9007199254740993"),
+				json.Number("-18446744073709551617"),
+			},
+		}
+
+		var v any
+		err := unmarshalWithDM(t, dm, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+
+	t.Run("negative bignum and positive bignum in same container", func(t *testing.T) {
+		// [2(18446744073709551616), 3(-18446744073709551617)]
+		data := mustHexDecode("82c249010000000000000000c349010000000000000000")
+		want := []any{
+			json.Number("18446744073709551616"),
+			json.Number("-18446744073709551617"),
+		}
+
+		var v any
+		err := unmarshalWithDM(t, dm, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+
+	t.Run("two consecutive integer items", func(t *testing.T) {
+		data := mustHexDecode("820102")
+		want := []any{json.Number("1"), json.Number("2")}
+
+		var v any
+		err := unmarshalWithDM(t, dm, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+
+	t.Run("integer map key", func(t *testing.T) {
+		// {2^53+1: "a"}
+		data := mustHexDecode("a11b00200000000000016161")
+		want := map[any]any{json.Number("9007199254740993"): "a"}
+
+		var v any
+		err := unmarshalWithDM(t, dm, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+
+	t.Run("indefinite length array and map", func(t *testing.T) {
+		// [_ 1, -2, {_ "k": 3}]
+		data := mustHexDecode("9f0121bf616b03ffff")
+		want := []any{
+			json.Number("1"),
+			json.Number("-2"),
+			map[any]any{"k": json.Number("3")},
+		}
+
+		var v any
+		err := unmarshalWithDM(t, dm, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+}
+
+func TestIntDecConvertJSONNumberStreamDecoder(t *testing.T) {
+	dm := mustDecMode(t, DecOptions{IntDec: IntDecConvertJSONNumber})
+
+	testCases := []struct {
+		name    string
+		data    []byte
+		wantObj any
+	}{
+		{
+			name:    "2^53+1",
+			data:    mustMarshal(t, defaultEncMode, uint64(9007199254740993)),
+			wantObj: json.Number("9007199254740993"),
+		},
+		{
+			name:    "negative int overflows int64",
+			data:    mustHexDecode("3b8000000000000000"),
+			wantObj: json.Number("-9223372036854775809"),
+		},
+		{
+			name:    "unsigned bignum",
+			data:    mustHexDecode("c249010000000000000000"),
+			wantObj: json.Number("18446744073709551616"),
+		},
+		{
+			name:    "negative bignum",
+			data:    mustHexDecode("c349010000000000000000"),
+			wantObj: json.Number("-18446744073709551617"),
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Stream three copies and check each decoded item.
+			var buf bytes.Buffer
+			for range 3 {
+				buf.Write(tc.data)
+			}
+			dec := dm.NewDecoder(&buf)
+			for range 3 {
+				var v any
+				err := dec.Decode(&v)
+				checkUnmarshal(t, "Decoder.Decode", v, err, tc.wantObj)
+			}
+			testDecoderEOF(t, dec)
+
+			// Streaming Decoder and Unmarshal must agree.
+			var vUnmarshal any
+			err := unmarshalWithDM(t, dm, tc.data, &vUnmarshal)
+			checkUnmarshal(t, "dm.Unmarshal", vUnmarshal, err, tc.wantObj)
+
+			var vStream any
+			err = dm.NewDecoder(bytes.NewReader(tc.data)).Decode(&vStream)
+			checkUnmarshal(t, "Decoder.Decode", vStream, err, tc.wantObj)
+			if !reflect.DeepEqual(vStream, vUnmarshal) {
+				t.Errorf("Decoder.Decode = %#v, dm.Unmarshal = %#v, want equal", vStream, vUnmarshal)
+			}
+		})
+	}
+}
+
+func TestIntDecConvertJSONNumberPreservesOtherSemantics(t *testing.T) {
+	dm := mustDecMode(t, DecOptions{IntDec: IntDecConvertJSONNumber})
+
+	t.Run("CBOR float stays float64", func(t *testing.T) {
+		data := mustHexDecode("fb400921fb54442d18") // 3.141592653589793
+		var v any
+		err := unmarshalWithDM(t, dm, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, float64(3.141592653589793))
+	})
+
+	t.Run("concrete Go numeric types keep default behavior", func(t *testing.T) {
+		// 2^53+1 into uint64 stays uint64.
+		data := mustMarshal(t, defaultEncMode, uint64(9007199254740993))
+
+		var u uint64
+		err := unmarshalWithDM(t, dm, data, &u)
+		checkUnmarshal(t, "dm.Unmarshal", u, err, uint64(9007199254740993))
+
+		var i int64
+		err = unmarshalWithDM(t, dm, mustHexDecode("1864"), &i)
+		checkUnmarshal(t, "dm.Unmarshal", i, err, int64(100))
+
+		var f float64
+		err = unmarshalWithDM(t, dm, mustHexDecode("1864"), &f)
+		checkUnmarshal(t, "dm.Unmarshal", f, err, float64(100))
+
+		var bi big.Int
+		err = unmarshalWithDM(t, dm, mustHexDecode("c249010000000000000000"), &bi)
+		checkUnmarshal(t, "dm.Unmarshal", bi, err, mustBigInt("18446744073709551616"))
+	})
+
+	t.Run("default mode is unchanged", func(t *testing.T) {
+		// With default options, 2^53+1 decodes to uint64 (not json.Number).
+		data := mustMarshal(t, defaultEncMode, uint64(9007199254740993))
+
+		var vDefault any
+		err := unmarshal(t, data, &vDefault)
+		checkUnmarshal(t, "Unmarshal", vDefault, err, uint64(9007199254740993))
+
+		var vMode any
+		err = unmarshalWithDM(t, mustDecMode(t, DecOptions{}), data, &vMode)
+		checkUnmarshal(t, "dm.Unmarshal", vMode, err, uint64(9007199254740993))
+	})
+
+	t.Run("registered tag still decodes to registered type", func(t *testing.T) {
+		tags := NewTagSet()
+		mustAddTag(t, tags, TagOptions{DecTag: DecTagRequired}, reflect.TypeFor[StringFoo](), 100)
+		dmTags := mustDecModeWithTags(t, DecOptions{IntDec: IntDecConvertJSONNumber}, tags)
+
+		// 100("a")
+		data := mustHexDecode("d8646161")
+		want := StringFoo("a")
+
+		var v any
+		err := unmarshalWithDM(t, dmTags, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+
+	t.Run("default map type still used", func(t *testing.T) {
+		dmMap := mustDecMode(t, DecOptions{
+			IntDec:         IntDecConvertJSONNumber,
+			DefaultMapType: reflect.TypeFor[map[string]any](),
+		})
+
+		// {"a": 1}
+		data := mustHexDecode("a1616101")
+		want := map[string]any{"a": json.Number("1")}
+
+		var v any
+		err := unmarshalWithDM(t, dmMap, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+
+	t.Run("concrete-typed default map keeps concrete integer semantics", func(t *testing.T) {
+		// When the configured map type has concrete int64 values, decoding into
+		// that map does not produce json.Number: only untyped targets do.
+		dmMap := mustDecMode(t, DecOptions{
+			IntDec:         IntDecConvertJSONNumber,
+			DefaultMapType: reflect.TypeFor[map[string]int64](),
+		})
+
+		// {"a": 1}
+		data := mustHexDecode("a1616101")
+		want := map[string]int64{"a": 1}
+
+		var v any
+		err := unmarshalWithDM(t, dmMap, data, &v)
+		checkUnmarshal(t, "dm.Unmarshal", v, err, want)
+	})
+
+	t.Run("epoch time tag still decodes to time.Time", func(t *testing.T) {
+		// Tag 1 (epoch time) is a time tag, not a bignum, and must be unaffected.
+		data := mustHexDecode("c11a00000001") // 1(1)
+
+		var v any
+		err := unmarshalWithDM(t, dm, data, &v)
+		if err != nil {
+			t.Fatalf("dm.Unmarshal: unexpected error: %v", err)
+		}
+		if _, ok := v.(time.Time); !ok {
+			t.Errorf("dm.Unmarshal = %T, want time.Time", v)
+		}
+	})
+
+	t.Run("unrecognized tag content and self-described tag", func(t *testing.T) {
+		// An unrecognized tag keeps wrapping the content in cbor.Tag, and the
+		// integer content is still converted to json.Number.
+		var v any
+		err := unmarshalWithDM(t, dm, mustHexDecode("d86401"), &v) // 100(1)
+		if err != nil {
+			t.Fatalf("dm.Unmarshal: unexpected error: %v", err)
+		}
+		tag, ok := v.(Tag)
+		if !ok {
+			t.Fatalf("dm.Unmarshal = %T, want cbor.Tag", v)
+		}
+		checkUnmarshal(t, "tag content", tag.Content, nil, json.Number("1"))
+
+		// UnrecognizedTagContentToAny strips the tag and returns the json.Number content.
+		dmContent := mustDecMode(t, DecOptions{
+			IntDec:               IntDecConvertJSONNumber,
+			UnrecognizedTagToAny: UnrecognizedTagContentToAny,
+		})
+		var v2 any
+		err = unmarshalWithDM(t, dmContent, mustHexDecode("d86401"), &v2)
+		checkUnmarshal(t, "dm.Unmarshal", v2, err, json.Number("1"))
+
+		// Self-described CBOR tag 55799 is transparent.
+		var v3 any
+		err = unmarshalWithDM(t, dm, mustHexDecode("d9d9f71b0020000000000001"), &v3)
+		checkUnmarshal(t, "dm.Unmarshal", v3, err, json.Number("9007199254740993"))
+	})
+
+	t.Run("existing error checks still apply", func(t *testing.T) {
+		// BignumTag forbidden still rejects bignum tags.
+		dmNoBignum := mustDecMode(t, DecOptions{
+			IntDec:    IntDecConvertJSONNumber,
+			BignumTag: BignumTagForbidden,
+		})
+		var v any
+		err := unmarshalWithDM(t, dmNoBignum, mustHexDecode("c249010000000000000000"), &v)
+		checkError[*UnacceptableDataItemError](t, "dm.Unmarshal", err, "cbor: data item of cbor type tag is not accepted by protocol: bignum")
+
+		// Overflow into a concrete int64 still errors.
+		var i int64
+		err = unmarshalWithDM(t, dm, mustHexDecode("1b8000000000000000"), &i)
+		checkError[*UnmarshalTypeError](t, "dm.Unmarshal", err, "cbor: cannot unmarshal positive integer into Go value of type int64 (9223372036854775808 overflows int64)")
+	})
+}
+
 func TestMapKeyByteString(t *testing.T) {
 	dmBSForbidden := mustDecMode(t, DecOptions{MapKeyByteString: MapKeyByteStringForbidden})
 	dmBSAllowed := mustDecMode(t, DecOptions{MapKeyByteString: MapKeyByteStringAllowed})

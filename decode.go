@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -393,6 +394,15 @@ const (
 	// - int64 if value fits
 	// - big.Int or *big.Int (see BigIntDecMode) if value doesn't fit into int64
 	IntDecConvertSignedOrBigInt
+
+	// IntDecConvertJSONNumber affects how CBOR integers (major type 0 and 1) and bignum
+	// (tag 2 and 3) decode to a value of type any.
+	// It makes every CBOR integer, including values that don't fit into int64 or uint64,
+	// decode to a json.Number holding the exact decimal representation of the mathematical
+	// integer value. No float64 conversion or rounding is performed.
+	// CBOR floating-point values and decoding into concrete Go numeric types (e.g. int64,
+	// uint64, float64, big.Int) are unaffected and keep their default behavior.
+	IntDecConvertJSONNumber
 
 	maxIntDec
 )
@@ -834,6 +844,8 @@ type DecOptions struct {
 
 	// IntDec specifies which Go integer type (int64, uint64, or [big.Int]) to use
 	// when decoding CBOR int (major type 0 and 1) to a value of type any.
+	// When set to IntDecConvertJSONNumber, CBOR integers and bignum decode to
+	// json.Number containing the exact decimal text of the integer value.
 	IntDec IntDecMode
 
 	// MapKeyByteString specifies how to decode CBOR byte string as map key
@@ -2150,12 +2162,26 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 
 			return int64(val), nil
 
+		case IntDecConvertJSONNumber:
+			return json.Number(strconv.FormatUint(val, 10)), nil
+
 		default:
 			// not reachable
 		}
 
 	case cborTypeNegativeInt:
 		_, _, val := d.readHead()
+
+		if d.dm.intDec == IntDecConvertJSONNumber {
+			if val > math.MaxInt64 {
+				// CBOR negative integer value overflows Go int64, use big.Int for exact decimal text.
+				bi := new(big.Int).SetUint64(val)
+				bi.Add(bi, big.NewInt(1))
+				bi.Neg(bi)
+				return json.Number(bi.String()), nil
+			}
+			return json.Number(strconv.FormatInt(int64(-1)^int64(val), 10)), nil
+		}
 
 		if val > math.MaxInt64 {
 			// CBOR negative integer value overflows Go int64, use big.Int instead.
@@ -2282,6 +2308,10 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 			b, _ := d.parseByteString()
 			bi := new(big.Int).SetBytes(b)
 
+			if d.dm.intDec == IntDecConvertJSONNumber {
+				return json.Number(bi.String()), nil
+			}
+
 			if d.dm.bigIntDec == BigIntDecodePointer {
 				return bi, nil
 			}
@@ -2292,6 +2322,10 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 			bi := new(big.Int).SetBytes(b)
 			bi.Add(bi, big.NewInt(1))
 			bi.Neg(bi)
+
+			if d.dm.intDec == IntDecConvertJSONNumber {
+				return json.Number(bi.String()), nil
+			}
 
 			if d.dm.bigIntDec == BigIntDecodePointer {
 				return bi, nil

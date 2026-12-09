@@ -176,6 +176,15 @@ func mustEncMode(t *testing.T, opts EncOptions) EncMode { //nolint:gocritic // i
 	return em
 }
 
+func mustMarshal(t *testing.T, em EncMode, v any) []byte {
+	t.Helper()
+	b, err := em.Marshal(v)
+	if err != nil {
+		t.Fatalf("Marshal: unexpected error: %v", err)
+	}
+	return b
+}
+
 func mustEncModeWithTags(t *testing.T, opts EncOptions, tags TagSet) EncMode { //nolint:gocritic // ignore hugeParam
 	t.Helper()
 	em, err := opts.EncModeWithTags(tags)
