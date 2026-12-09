@@ -826,6 +826,13 @@ type DecOptions struct {
 	// Default is 128*1024=131072 and it can be set to [16, 2147483647]
 	MaxMapPairs int
 
+	// MaxTokenSize specifies the maximum size in bytes of a single scalar token
+	// (a CBOR byte string or text string, including the concatenated chunks of
+	// an indefinite-length string) readable by TokenReader. It only applies to
+	// TokenReader; Decoder.Decode is unaffected. The default is 16 MiB and it
+	// can be set to [16, 2147483647].
+	MaxTokenSize int
+
 	// IndefLength specifies whether to allow indefinite-length CBOR items.
 	IndefLength IndefLengthMode
 
@@ -994,6 +1001,10 @@ const (
 	minMaxMapPairs     = 16
 	maxMaxMapPairs     = 2147483647
 
+	defaultMaxTokenSize = 16 * 1024 * 1024
+	minMaxTokenSize     = 16
+	maxMaxTokenSize     = 2147483647
+
 	defaultMaxNestedLevels = 32
 	minMaxNestedLevels     = 4
 	maxMaxNestedLevels     = 65535
@@ -1049,6 +1060,12 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		opts.MaxMapPairs = defaultMaxMapPairs
 	} else if opts.MaxMapPairs < minMaxMapPairs || opts.MaxMapPairs > maxMaxMapPairs {
 		return nil, invalidDecOptionRangeError("MaxMapPairs", opts.MaxMapPairs, minMaxMapPairs, maxMaxMapPairs)
+	}
+
+	if opts.MaxTokenSize == 0 {
+		opts.MaxTokenSize = defaultMaxTokenSize
+	} else if opts.MaxTokenSize < minMaxTokenSize || opts.MaxTokenSize > maxMaxTokenSize {
+		return nil, invalidDecOptionRangeError("MaxTokenSize", opts.MaxTokenSize, minMaxTokenSize, maxMaxTokenSize)
 	}
 
 	if !opts.ExtraReturnErrors.valid() {
@@ -1131,6 +1148,7 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		maxNestedLevels:           opts.MaxNestedLevels,
 		maxArrayElements:          opts.MaxArrayElements,
 		maxMapPairs:               opts.MaxMapPairs,
+		maxTokenSize:              opts.MaxTokenSize,
 		indefLength:               opts.IndefLength,
 		tagsMd:                    opts.TagsMd,
 		intDec:                    opts.IntDec,
@@ -1259,6 +1277,10 @@ type DecMode interface {
 	// NewDecoder returns a new decoder that reads from r using dm DecMode.
 	NewDecoder(r io.Reader) *Decoder
 
+	// NewTokenReader returns a new event-based token reader that reads from r
+	// using dm DecMode.
+	NewTokenReader(r io.Reader) *TokenReader
+
 	// DecOptions returns user specified options used to create this DecMode.
 	DecOptions() DecOptions
 }
@@ -1270,6 +1292,7 @@ type decMode struct {
 	maxNestedLevels           int
 	maxArrayElements          int
 	maxMapPairs               int
+	maxTokenSize              int
 	indefLength               IndefLengthMode
 	tagsMd                    TagsMode
 	intDec                    IntDecMode
@@ -1320,6 +1343,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		MaxNestedLevels:           dm.maxNestedLevels,
 		MaxArrayElements:          dm.maxArrayElements,
 		MaxMapPairs:               dm.maxMapPairs,
+		MaxTokenSize:              dm.maxTokenSize,
 		IndefLength:               dm.indefLength,
 		TagsMd:                    dm.tagsMd,
 		IntDec:                    dm.intDec,

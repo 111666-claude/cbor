@@ -79,6 +79,7 @@ EncMode, UserBufferEncMode, and DecMode Interfaces
 		Valid(data []byte) error          // Deprecated: use Wellformed instead.
 		Wellformed(data []byte) error
 		NewDecoder(r io.Reader) *Decoder
+		NewTokenReader(r io.Reader) *TokenReader
 		DecOptions() DecOptions
 	}
 
@@ -95,6 +96,29 @@ Using Default Decoding Mode
 
 	decoder := cbor.NewDecoder(r)
 	err = decoder.Decode(&v)
+
+Reading CBOR as a Stream of Tokens
+
+	// TokenReader reports container boundaries, map keys, scalars, and tags one
+	// event at a time, so a caller can inspect items incrementally and Skip a
+	// whole subtree without decoding it into a Go value.
+	tr := cbor.NewTokenReader(r)
+	for {
+		tok, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// Truncation, syntax, or resource-limit errors are returned here;
+			// call Reset before reusing the reader.
+		}
+		switch tok.Type {
+		case cbor.TokenTypeMapStart:
+			// tok.Length is the declared pair count, or -1 for indefinite length.
+		case cbor.TokenTypeArrayEnd, cbor.TokenTypeMapEnd:
+			// ...
+		}
+	}
 
 Using Default Mode of UnmarshalFirst to Decode CBOR Sequences
 

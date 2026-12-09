@@ -68,6 +68,16 @@ func TestDecModeInvalidOptions(t *testing.T) {
 			wantErrorMsg: "cbor: invalid MaxMapPairs 2147483648 (range is [16, 2147483647])",
 		},
 		{
+			name:         "MaxTokenSize < 16",
+			opts:         DecOptions{MaxTokenSize: 1},
+			wantErrorMsg: "cbor: invalid MaxTokenSize 1 (range is [16, 2147483647])",
+		},
+		{
+			name:         "MaxTokenSize > 2147483647",
+			opts:         DecOptions{MaxTokenSize: 2147483648},
+			wantErrorMsg: "cbor: invalid MaxTokenSize 2147483648 (range is [16, 2147483647])",
+		},
+		{
 			name:         "IndefLength below range of valid modes",
 			opts:         DecOptions{IndefLength: -1},
 			wantErrorMsg: "cbor: invalid IndefLength -1",
@@ -334,6 +344,14 @@ func TestDecModeDefaultMaxMapPairs(t *testing.T) {
 	}
 }
 
+func TestDecModeDefaultMaxTokenSize(t *testing.T) {
+	dm := mustDecMode(t, DecOptions{})
+	maxTokenSize := dm.DecOptions().MaxTokenSize
+	if maxTokenSize != defaultMaxTokenSize {
+		t.Errorf("dm.DecOptions().MaxTokenSize = %d, want %d", maxTokenSize, defaultMaxTokenSize)
+	}
+}
+
 func TestDecOptionsConflictWithRegisteredTags(t *testing.T) {
 	type empty struct{}
 
@@ -452,6 +470,7 @@ func TestDecOptions(t *testing.T) {
 		MaxNestedLevels:           100,
 		MaxArrayElements:          102,
 		MaxMapPairs:               101,
+		MaxTokenSize:              2048,
 		IndefLength:               IndefLengthForbidden,
 		TagsMd:                    TagsForbidden,
 		IntDec:                    IntDecConvertSigned,
