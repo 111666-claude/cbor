@@ -20,6 +20,15 @@ type Decoder struct {
 	bytesRead int
 }
 
+// maxRetainedBufCap limits the capacity of buf retained after a CBOR data
+// item is consumed. A large data item (e.g. a multi-MiB byte string) can grow
+// buf well beyond this; once the item is consumed and only a small tail of
+// unread data remains, the idle capacity is reclaimed so that a long-lived
+// Decoder handling mostly small data items doesn't pin the large allocation.
+// The limit only applies when the unread data fits; a large unread tail keeps
+// a buffer large enough to hold it.
+const maxRetainedBufCap = 512 << 10 // 512 KiB
+
 // NewDecoder returns a new decoder that reads and decodes from r using
 // the default decoding options.
 func NewDecoder(r io.Reader) *Decoder {
@@ -47,6 +56,7 @@ func (dec *Decoder) Decode(v any) error {
 				// Advance offset so the next CBOR data item can be decoded.
 				dec.off += n
 				dec.bytesRead += n
+				dec.shrinkBuf()
 			}
 		}
 
@@ -65,6 +75,10 @@ func (dec *Decoder) Decode(v any) error {
 	dec.off += dec.d.off
 	dec.bytesRead += dec.d.off
 
+	// Reclaim idle capacity left behind by a large data item before the
+	// next read; no-op while buf is already small.
+	dec.shrinkBuf()
+
 	return err
 }
 
@@ -80,6 +94,7 @@ func (dec *Decoder) Skip() error {
 
 	dec.off += n
 	dec.bytesRead += n
+	dec.shrinkBuf()
 	return nil
 }
 
@@ -182,6 +197,41 @@ func (dec *Decoder) read() (int, error) {
 func (dec *Decoder) overwriteBuf(newBuf []byte) {
 	n := copy(dec.buf, newBuf)
 	dec.buf = dec.buf[:n]
+	dec.off = 0
+}
+
+// shrinkBuf reclaims idle buffer capacity after a CBOR data item has been
+// consumed. It only reallocates when all of the following hold:
+//   - buf's capacity exceeds maxRetainedBufCap, and
+//   - the new capacity (maxRetainedBufCap, or the next geometric step large
+//     enough to hold the unread tail) would be at most half of the current
+//     capacity, so the buffer isn't resized repeatedly while it is still
+//     filling.
+//
+// The unread tail (if any) is moved to the start of the new buffer, preserving
+// stream boundaries and the contract that dec.buf[dec.off:] holds every byte
+// not yet consumed.
+func (dec *Decoder) shrinkBuf() {
+	if cap(dec.buf) <= maxRetainedBufCap {
+		return
+	}
+
+	// Size the replacement buffer to the unread tail, but don't retain more
+	// than maxRetainedBufCap of idle capacity once the tail is small.
+	newCap := maxRetainedBufCap
+	for newCap < len(dec.buf)-dec.off {
+		newCap *= 2
+	}
+
+	if newCap*2 > cap(dec.buf) {
+		// Reclaiming would free less than half the capacity; avoid churn.
+		return
+	}
+
+	unread := dec.buf[dec.off:]
+	newBuf := make([]byte, len(unread), newCap)
+	copy(newBuf, unread)
+	dec.buf = newBuf
 	dec.off = 0
 }
 
