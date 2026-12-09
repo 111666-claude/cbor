@@ -133,6 +133,7 @@ type decodingStructType struct {
 	fields               decodingFields
 	fieldIndicesByName   map[string]int // Only populated if toArray is false
 	fieldIndicesByIntKey map[int64]int  // Only populated if toArray is false
+	unknownCollector     *decodingField // Optional field collecting unmatched string keys
 	err                  error
 	toArray              bool
 }
@@ -146,7 +147,12 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 		return structType, nil
 	}
 
-	flds, structOptions := collectFields(t)
+	flds, structOptions, err := collectFields(t)
+	if err != nil {
+		structType := &decodingStructType{err: err}
+		decodingStructTypeCache.Store(t, structType)
+		return nil, err
+	}
 
 	hasToArray, hasToIndefArray, err := parseArrayStructOptions(t, structOptions)
 	if err != nil {
@@ -158,6 +164,12 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 	// accepts definite- and indefinite-length arrays interchangeably, so
 	// the same code path serves both options.
 	if hasToArray || hasToIndefArray {
+		if hasUnknownCollectorField(flds) {
+			err = errors.New("cbor: unknown-fields collector field cannot be used with the toarray or toindefarray struct option")
+			structType := &decodingStructType{err: err}
+			decodingStructTypeCache.Store(t, structType)
+			return nil, err
+		}
 		return getDecodingStructToArrayType(t, flds)
 	}
 
@@ -165,6 +177,7 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 	var fieldIndicesByIntKey map[int64]int
 
 	decFlds := make(decodingFields, len(flds))
+	var unknownCollector *decodingField
 	for i, f := range flds {
 		// nameAsInt is set in collectFields() except for fields with an unparsable tagged name.
 		// Atoi() is called here to catch and save parsing errors.
@@ -176,6 +189,18 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 				decodingStructTypeCache.Store(t, structType)
 				return nil, structType.err
 			}
+		}
+
+		decFlds[i] = &decodingField{
+			field:   *f,
+			typInfo: getTypeInfo(f.typ),
+		}
+		if f.unknownCollector {
+			// The collector is not matched by its own name: every unmatched
+			// text-string key is routed into it. collectFields() guarantees
+			// there is at most one collector per struct level.
+			unknownCollector = decFlds[i]
+			continue
 		}
 
 		if f.keyAsInt {
@@ -202,17 +227,13 @@ func getDecodingStructType(t reflect.Type) (*decodingStructType, error) {
 			}
 			fieldIndicesByName[f.name] = i
 		}
-
-		decFlds[i] = &decodingField{
-			field:   *f,
-			typInfo: getTypeInfo(f.typ),
-		}
 	}
 
 	structType := &decodingStructType{
 		fields:               decFlds,
 		fieldIndicesByName:   fieldIndicesByName,
 		fieldIndicesByIntKey: fieldIndicesByIntKey,
+		unknownCollector:     unknownCollector,
 	}
 	decodingStructTypeCache.Store(t, structType)
 	return structType, nil
@@ -252,6 +273,7 @@ type encodingStructType struct {
 	bytewiseFields     encodingFields // Only populated if struct is not array-shaped
 	lengthFirstFields  encodingFields // Only populated if struct is not array-shaped
 	omitEmptyFieldsIdx []int          // Only populated if struct is not array-shaped
+	unknownCollector   *encodingField // Optional field collecting unmatched string keys
 	err                error
 	toArray            bool // True iff the struct declares the `toarray` option
 	toIndefArray       bool // True iff the struct declares the `toindefarray` option
@@ -288,7 +310,12 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 		return structType, nil
 	}
 
-	flds, structOptions := collectFields(t)
+	flds, structOptions, err := collectFields(t)
+	if err != nil {
+		structType := &encodingStructType{err: err}
+		encodingStructTypeCache.Store(t, structType)
+		return nil, err
+	}
 
 	hasToArray, hasToIndefArray, err := parseArrayStructOptions(t, structOptions)
 	if err != nil {
@@ -297,18 +324,28 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 		return nil, err
 	}
 	if hasToArray || hasToIndefArray {
+		if hasUnknownCollectorField(flds) {
+			err = errors.New("cbor: unknown-fields collector field cannot be used with the toarray or toindefarray struct option")
+			structType := &encodingStructType{err: err}
+			encodingStructTypeCache.Store(t, structType)
+			return nil, err
+		}
 		return getEncodingStructToArrayType(t, flds, hasToArray, hasToIndefArray)
 	}
 
 	var hasKeyAsInt bool
 	var hasKeyAsStr bool
 	var omitEmptyIdx []int
+	var unknownCollector *encodingField
 
 	encFlds := make(encodingFields, len(flds))
 
 	for i, f := range flds {
 		encFlds[i] = &encodingField{field: *f}
 		ef := encFlds[i]
+		if f.unknownCollector {
+			unknownCollector = ef
+		}
 
 		// Get field's encodeFunc
 		ef.ef, ef.ief, ef.izf = getEncodeFunc(f.typ)
@@ -383,6 +420,7 @@ func getEncodingStructType(t reflect.Type) (*encodingStructType, error) {
 		bytewiseFields:     bytewiseFields,
 		lengthFirstFields:  lengthFirstFields,
 		omitEmptyFieldsIdx: omitEmptyIdx,
+		unknownCollector:   unknownCollector,
 	}
 
 	encodingStructTypeCache.Store(t, structType)

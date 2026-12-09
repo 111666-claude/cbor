@@ -13,14 +13,15 @@ import (
 
 // field holds shared struct field metadata returned by collectFields().
 type field struct {
-	name      string
-	nameAsInt int64 // used to match field name with CBOR int
-	idx       []int
-	typ       reflect.Type // used during cache building only
-	keyAsInt  bool         // used to encode/decode field name as int
-	tagged    bool         // used to choose dominant field (at the same level tagged fields dominate untagged fields)
-	omitEmpty bool         // used to skip empty field
-	omitZero  bool         // used to skip zero field
+	name             string
+	nameAsInt        int64 // used to match field name with CBOR int
+	idx              []int
+	typ              reflect.Type // used during cache building only
+	keyAsInt         bool         // used to encode/decode field name as int
+	tagged           bool         // used to choose dominant field (at the same level tagged fields dominate untagged fields)
+	omitEmpty        bool         // used to skip empty field
+	omitZero         bool         // used to skip zero field
+	unknownCollector bool         // field collects unmatched string keys with raw CBOR values
 }
 
 type fields []*field
@@ -81,7 +82,7 @@ func nameLevelAndTagFieldCmp(fi, fj *field) int {
 }
 
 // collectFields returns visible fields of struct type t following visibility rules for JSON encoding.
-func collectFields(t reflect.Type) (flds fields, structOptions string) {
+func collectFields(t reflect.Type) (flds fields, structOptions string, err error) {
 	// Get special field "_" tag options
 	if f, ok := t.FieldByName("_"); ok {
 		tag := f.Tag.Get("cbor")
@@ -124,13 +125,20 @@ func collectFields(t reflect.Type) (flds fields, structOptions string) {
 	// during deduplication.
 	for _, f := range flds {
 		if f.keyAsInt {
-			nameAsInt, err := strconv.Atoi(f.name)
-			if err != nil {
+			nameAsInt, numErr := strconv.Atoi(f.name)
+			if numErr != nil {
 				continue // Leave invalid names for callers to report.
 			}
 			f.nameAsInt = int64(nameAsInt)
 			f.name = strconv.Itoa(nameAsInt)
 		}
+	}
+
+	// Validate explicit unknown-field collectors before deduplication so that
+	// collector/known-field name conflicts are reported instead of being
+	// silently eliminated by the same-name field dedup rules.
+	if collectErr := validateUnknownCollectorFields(t, flds); collectErr != nil {
+		return nil, structOptions, collectErr
 	}
 
 	slices.SortFunc(flds, nameLevelAndTagFieldCmp)
@@ -159,7 +167,7 @@ func collectFields(t reflect.Type) (flds fields, structOptions string) {
 	// Sort fields by field index
 	slices.SortFunc(flds, indexFieldCmp)
 
-	return flds, structOptions
+	return flds, structOptions, nil
 }
 
 // appendFields appends type t's exportable fields to flds and anonymous struct fields to nTypes .
@@ -196,7 +204,7 @@ func appendFields(
 
 		// Parse field tag options
 		var tagFieldName string
-		var omitempty, omitzero, keyasint bool
+		var omitempty, omitzero, keyasint, unknownCollector bool
 		for j := 0; tag != ""; j++ {
 			var token string
 			before, after, ok := strings.Cut(tag, ",")
@@ -215,8 +223,20 @@ func appendFields(
 					omitzero = true
 				case "keyasint":
 					keyasint = true
+				default:
+					if isUnknownCollectorTagOption(token) {
+						unknownCollector = true
+					}
 				}
 			}
+		}
+
+		// A field of the dedicated UnknownFields type is an explicit collector
+		// even without the "unknown" tag option, as long as it doesn't carry
+		// an explicit field name (e.g. `cbor:"meta"` makes it an ordinary
+		// named map field).
+		if !unknownCollector && tagFieldName == "" && ft == typeUnknownFields {
+			unknownCollector = true
 		}
 
 		fieldName := tagFieldName
@@ -230,13 +250,14 @@ func appendFields(
 
 		if !f.Anonymous || ft.Kind() != reflect.Struct || tagFieldName != "" {
 			flds = append(flds, &field{
-				name:      fieldName,
-				idx:       fIdx,
-				typ:       f.Type,
-				omitEmpty: omitempty,
-				omitZero:  omitzero,
-				keyAsInt:  keyasint,
-				tagged:    tagged})
+				name:             fieldName,
+				idx:              fIdx,
+				typ:              f.Type,
+				omitEmpty:        omitempty,
+				omitZero:         omitzero,
+				keyAsInt:         keyasint,
+				tagged:           tagged,
+				unknownCollector: unknownCollector})
 		} else {
 			if nTypes == nil {
 				nTypes = make(map[reflect.Type][][]int)

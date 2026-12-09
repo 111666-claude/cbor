@@ -52,7 +52,7 @@ func findStructFieldByKey(
 func findFieldCaseInsensitive(flds decodingFields, key string) (int, bool) {
 	keyLen := len(key)
 	for i, f := range flds {
-		if f.keyAsInt {
+		if f.keyAsInt || f.unknownCollector {
 			continue
 		}
 		if len(f.name) == keyLen && strings.EqualFold(f.name, key) {

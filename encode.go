@@ -65,9 +65,14 @@ import (
 //
 // Marshal supports format string stored under the "cbor" key in the struct
 // field's tag.  CBOR format string can specify the name of the field,
-// "omitempty", "omitzero" and "keyasint" options, and special case "-" for
-// field omission. If "cbor" key is absent, Marshal uses "json" key.
+// "omitempty", "omitzero", "keyasint" and "unknown" options, and special
+// case "-" for field omission. If "cbor" key is absent, Marshal uses "json" key.
 // The "omitzero" option matches Go 1.24+ stdlib encoding/json behavior.
+//
+// The "unknown" option marks a field of type UnknownFields (or
+// map[string]RawMessage) as the unknown-field collector. Its entries are
+// encoded as sibling map key/value pairs at the same map level, with each
+// value emitted verbatim as its raw CBOR. See UnknownFields for details.
 //
 // Struct field name is treated as integer if it has "keyasint" option in
 // its format string.  The format string must specify an integer as its
@@ -1599,10 +1604,19 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 
 	dst = em.appendTagBytes(dst, v)
 
+	// Reserve the map head with the maximum possible entry count: the
+	// collector field occupies one field slot but contributes one entry per
+	// collected key. The head is rewritten (and entries shifted) later if
+	// the actual count is smaller, e.g. due to omitempty.
+	headFieldCount := len(flds)
+	if cf := structType.unknownCollector; cf != nil {
+		headFieldCount = len(flds) - 1 + collectorMapLen(v, cf)
+	}
+
 	// Encode head with struct field count.
 	// Head is rewritten later if actual encoded field count is different from struct field count.
 	headBeginOffset := len(dst)
-	dst = appendHead(dst, byte(cborTypeMap), uint64(len(flds)))
+	dst = appendHead(dst, byte(cborTypeMap), uint64(headFieldCount))
 	encodedHeadLen := len(dst) - headBeginOffset
 
 	kvBeginOffset := len(dst)
@@ -1640,6 +1654,18 @@ func encodeStruct(dst []byte, em *encMode, v reflect.Value) (_ []byte, err error
 			if zero {
 				continue
 			}
+		}
+
+		if f.unknownCollector {
+			// Emit collected unknown fields as sibling map entries with
+			// their original raw CBOR values.
+			var collectedCount int
+			dst, collectedCount, err = appendUnknownCollectorEntries(dst, em, fv)
+			if err != nil {
+				return dst, err
+			}
+			kvCount += collectedCount
+			continue
 		}
 
 		if !f.keyAsInt && em.fieldName == FieldNameToByteString {

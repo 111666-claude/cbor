@@ -94,6 +94,14 @@ import (
 // Map key-value pairs without corresponding struct fields are ignored.  See
 // DecOptions.ExtraReturnErrors to return error at unknown field.
 //
+// A struct field of type UnknownFields (or map[string]RawMessage) tagged with
+// the "unknown" cbor option acts as an explicit unknown-field collector:
+// unmatched text-string keys are stored with their raw encoded CBOR values
+// instead of being discarded, and Marshal writes them back into the same map
+// level. This is opt-in; see UnknownFields for details and conflict/duplicate
+// rules. DecOptions.ExtraReturnErrors with ExtraDecErrorUnknownField takes
+// precedence and still returns UnknownFieldError.
+//
 // To unmarshal a CBOR text string into a time.Time value, Unmarshal parses text
 // string formatted in RFC3339.  To unmarshal a CBOR integer/float into a
 // time.Time value, Unmarshal creates an unix time with integer/float as seconds
@@ -3043,6 +3051,18 @@ func (d *decoder) parseMapToStruct(v reflect.Value, tInfo *typeInfo) error { //n
 			}
 
 			// No matching struct field found.
+			// An unmatched text-string key may be collected by the struct's
+			// explicit unknown-field collector. The strict unknown-field
+			// option keeps its error contract and takes precedence.
+			if t == cborTypeTextString &&
+				structType.unknownCollector != nil &&
+				(d.dm.extraReturnErrors&ExtraDecErrorUnknownField) == 0 {
+				if collectErr := d.collectUnknownMapEntry(v, structType.unknownCollector, string(keyBytes), i, count, hasSize, &unmatchedMapKeys); collectErr != nil {
+					return collectErr
+				}
+				continue
+			}
+
 			if unmatchedErr := handleUnmatchedMapEntry(d, string(keyBytes), i, count, hasSize, &unmatchedMapKeys); unmatchedErr != nil {
 				return unmatchedErr
 			}
