@@ -227,6 +227,21 @@ func TestEncModeInvalidOptions(t *testing.T) {
 			opts:         EncOptions{IndefLength: IndefLengthForbidden, ToIndefArrayStructTag: ToIndefArrayStructTagAllowed},
 			wantErrorMsg: "cbor: cannot set ToIndefArrayStructTag to ToIndefArrayStructTagAllowed when IndefLength is IndefLengthForbidden",
 		},
+		{
+			name:         "TypedArray below range of valid modes",
+			opts:         EncOptions{TypedArray: -1},
+			wantErrorMsg: "cbor: invalid TypedArray -1",
+		},
+		{
+			name:         "TypedArray above range of valid modes",
+			opts:         EncOptions{TypedArray: 101},
+			wantErrorMsg: "cbor: invalid TypedArray 101",
+		},
+		{
+			name:         "TypedArray enabled with TagsForbidden",
+			opts:         EncOptions{TagsMd: TagsForbidden, TypedArray: TypedArrayBigEndian},
+			wantErrorMsg: "cbor: cannot set TagsMd to TagsForbidden when TypedArray is not TypedArrayNone",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := tc.opts.EncMode()
@@ -387,6 +402,7 @@ func TestEncOptions(t *testing.T) {
 		BinaryMarshaler:         BinaryMarshalerNone,
 		TextMarshaler:           TextMarshalerTextString,
 		JSONMarshalerTranscoder: stubTranscoder{},
+		TypedArray:              TypedArrayBigEndian,
 	}
 	ov := reflect.ValueOf(opts1)
 	for i := range ov.NumField() {

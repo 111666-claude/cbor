@@ -635,6 +635,14 @@ type EncOptions struct {
 
 	// ToIndefArrayStructTag specifies whether the `toindefarray` struct tag option is honored.
 	ToIndefArrayStructTag ToIndefArrayStructTagMode
+
+	// TypedArray specifies whether Go []uint16, []uint32, and fixed-size arrays of those
+	// element types are encoded as RFC 8746 typed-array tags enclosing a byte string of
+	// contiguous element bytes. TypedArrayBigEndian uses tags 65 (uint16) and 66 (uint32),
+	// and TypedArrayLittleEndian uses tags 69 (uint16) and 70 (uint32). TypedArrayNone
+	// (the default) encodes these values as regular CBOR arrays. []byte and other types
+	// are unaffected.
+	TypedArray TypedArrayMode
 }
 
 // CanonicalEncOptions returns EncOptions for "Canonical CBOR" encoding,
@@ -848,6 +856,12 @@ func (opts EncOptions) encMode() (*encMode, error) { //nolint:gocritic // ignore
 	if opts.IndefLength == IndefLengthForbidden && opts.ToIndefArrayStructTag == ToIndefArrayStructTagAllowed {
 		return nil, conflictingEncOptionsError("ToIndefArrayStructTag", "ToIndefArrayStructTagAllowed", "IndefLength is IndefLengthForbidden")
 	}
+	if !opts.TypedArray.valid() {
+		return nil, invalidEncOptionError("TypedArray", int(opts.TypedArray))
+	}
+	if opts.TagsMd == TagsForbidden && opts.TypedArray != TypedArrayNone {
+		return nil, tagsForbiddenEncOptionError("TypedArray is not TypedArrayNone")
+	}
 	em := encMode{
 		sort:                      opts.Sort,
 		shortestFloat:             opts.ShortestFloat,
@@ -870,6 +884,7 @@ func (opts EncOptions) encMode() (*encMode, error) { //nolint:gocritic // ignore
 		textMarshaler:             opts.TextMarshaler,
 		jsonMarshalerTranscoder:   opts.JSONMarshalerTranscoder,
 		toIndefArrayStructTag:     opts.ToIndefArrayStructTag,
+		typedArray:                opts.TypedArray,
 	}
 	return &em, nil
 }
@@ -937,6 +952,7 @@ type encMode struct {
 	textMarshaler             TextMarshalerMode
 	jsonMarshalerTranscoder   Transcoder
 	toIndefArrayStructTag     ToIndefArrayStructTagMode
+	typedArray                TypedArrayMode
 }
 
 var defaultEncMode, _ = EncOptions{}.encMode()
@@ -1032,6 +1048,7 @@ func (em *encMode) EncOptions() EncOptions {
 		TextMarshaler:           em.textMarshaler,
 		JSONMarshalerTranscoder: em.jsonMarshalerTranscoder,
 		ToIndefArrayStructTag:   em.toIndefArrayStructTag,
+		TypedArray:              em.typedArray,
 	}
 }
 
@@ -1395,6 +1412,17 @@ func (ae arrayEncodeFunc) encode(dst []byte, em *encMode, v reflect.Value) ([]by
 	if v.Kind() == reflect.Slice && v.IsNil() && em.nilContainers == NilContainerAsNull {
 		dst = append(dst, cborNil)
 		return dst, nil
+	}
+	if em.typedArray != TypedArrayNone {
+		// Registered TagSet entries take precedence so that per-type tag
+		// registrations are not replaced by a typed-array tag.
+		registered := false
+		if em.tags != nil {
+			registered = em.tags.getEncTagItemFromType(v.Type()) != nil
+		}
+		if !registered && canEncodeTypedArray(v) {
+			return encodeTypedArray(dst, em, v)
+		}
 	}
 	dst = em.appendTagBytes(dst, v)
 	alen := v.Len()

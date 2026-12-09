@@ -927,6 +927,19 @@ type DecOptions struct {
 	// implement json.Unmarshaler but do not also implement cbor.Unmarshaler. If nil, decoding
 	// behavior is not influenced by whether or not a type implements json.Unmarshaler.
 	JSONUnmarshalerTranscoder Transcoder
+
+	// TypedArray specifies whether RFC 8746 typed-array tags 65, 66, 69, and 70
+	// are decoded to Go []uint16, []uint32, and fixed-size arrays of the matching
+	// element type. When enabled, the tag number determines element width and byte
+	// order:
+	//   - tag 65: uint16, big-endian
+	//   - tag 66: uint32, big-endian
+	//   - tag 69: uint16, little-endian
+	//   - tag 70: uint32, little-endian
+	// A byte string whose length is not a whole number of elements produces a
+	// TypedArrayLengthError rather than being silently truncated.
+	// TypedArrayNone (the default) leaves these tags unrecognized.
+	TypedArray TypedArrayMode
 }
 
 // DecMode returns DecMode with immutable options and no tags (safe for concurrency).
@@ -1125,6 +1138,10 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		return nil, invalidDecOptionError("TextUnmarshaler", int(opts.TextUnmarshaler))
 	}
 
+	if !opts.TypedArray.valid() {
+		return nil, invalidDecOptionError("TypedArray", int(opts.TypedArray))
+	}
+
 	dm := decMode{
 		dupMapKey:                 opts.DupMapKey,
 		timeTag:                   opts.TimeTag,
@@ -1154,6 +1171,7 @@ func (opts DecOptions) decMode() (*decMode, error) { //nolint:gocritic // ignore
 		binaryUnmarshaler:         opts.BinaryUnmarshaler,
 		textUnmarshaler:           opts.TextUnmarshaler,
 		jsonUnmarshalerTranscoder: opts.JSONUnmarshalerTranscoder,
+		typedArray:                opts.TypedArray,
 	}
 
 	dm.wellformedSyntaxMode = newWellformedSyntaxMode(&dm)
@@ -1293,6 +1311,7 @@ type decMode struct {
 	binaryUnmarshaler         BinaryUnmarshalerMode
 	textUnmarshaler           TextUnmarshalerMode
 	jsonUnmarshalerTranscoder Transcoder
+	typedArray                TypedArrayMode
 
 	// wellformedSyntaxMode is used for wellformedness syntax and resource limitation checks.
 	// wellformedSyntaxMode has all user configured resource limitations (maxNestedLevels,
@@ -1343,6 +1362,7 @@ func (dm *decMode) DecOptions() DecOptions {
 		BinaryUnmarshaler:         dm.binaryUnmarshaler,
 		TextUnmarshaler:           dm.textUnmarshaler,
 		JSONUnmarshalerTranscoder: dm.jsonUnmarshalerTranscoder,
+		TypedArray:                dm.typedArray,
 	}
 }
 
@@ -1498,6 +1518,10 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 	for d.nextCBORType() == cborTypeTag {
 		_, _, tagNum := d.readHead()
 		if err := validBuiltinTag(tagNum, d.data[d.off]); err != nil {
+			d.skip()
+			return err
+		}
+		if err := d.validTypedArrayTag(tagNum); err != nil {
 			d.skip()
 			return err
 		}
@@ -1775,6 +1799,17 @@ func (d *decoder) parseToValue(v reflect.Value, tInfo *typeInfo) error { //nolin
 			// treat tags 21-23 as unregistered tags.
 			if d.dm.byteStringToString == ByteStringToStringAllowedWithExpectedLaterEncoding || d.dm.byteStringExpectedFormat != ByteStringExpectedFormatNone {
 				return d.parseToValueWithExpectedLaterEncodingTag(v, tInfo, tagNum)
+			}
+
+		default:
+			if d.dm.typedArray != TypedArrayNone {
+				if width, _, ok := typedArrayTagSpec(tagNum); ok {
+					if typedArrayDestinationMatch(tInfo.nonPtrKind, tInfo.nonPtrType.Elem().Kind(), width) {
+						return d.parseTypedArray(v, tInfo, tagNum)
+					}
+					d.skip()
+					return &UnmarshalTypeError{CBORType: t.String(), GoType: tInfo.nonPtrType.String()}
+				}
 			}
 		}
 
@@ -2100,6 +2135,10 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 			d.skip()
 			return nil, err
 		}
+		if err := d.validTypedArrayTag(tagNum); err != nil {
+			d.skip()
+			return nil, err
+		}
 	}
 	d.off = off
 
@@ -2288,6 +2327,23 @@ func (d *decoder) parse(skipSelfDescribedTag bool) (any, error) { //nolint:gocyc
 			if d.dm.byteStringToString == ByteStringToStringAllowedWithExpectedLaterEncoding ||
 				d.dm.byteStringExpectedFormat != ByteStringExpectedFormatNone {
 				return d.parseWithExpectedLaterEncodingTag(tagNum)
+			}
+
+		default:
+			if d.dm.typedArray != TypedArrayNone {
+				if width, _, ok := typedArrayTagSpec(tagNum); ok {
+					var rt reflect.Type
+					if width == 2 {
+						rt = reflect.TypeFor[[]uint16]()
+					} else {
+						rt = reflect.TypeFor[[]uint32]()
+					}
+					rv := reflect.New(rt).Elem()
+					if err := d.parseTypedArray(rv, getTypeInfo(rt), tagNum); err != nil {
+						return nil, err
+					}
+					return rv.Interface(), nil
+				}
 			}
 		}
 

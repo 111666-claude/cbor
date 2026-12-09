@@ -302,6 +302,16 @@ func TestDecModeInvalidOptions(t *testing.T) {
 			opts:         DecOptions{TextUnmarshaler: 101},
 			wantErrorMsg: "cbor: invalid TextUnmarshaler 101",
 		},
+		{
+			name:         "TypedArray below range of valid modes",
+			opts:         DecOptions{TypedArray: -1},
+			wantErrorMsg: "cbor: invalid TypedArray -1",
+		},
+		{
+			name:         "TypedArray above range of valid modes",
+			opts:         DecOptions{TypedArray: 101},
+			wantErrorMsg: "cbor: invalid TypedArray 101",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := tc.opts.DecMode()
@@ -475,6 +485,7 @@ func TestDecOptions(t *testing.T) {
 		BinaryUnmarshaler:         BinaryUnmarshalerNone,
 		TextUnmarshaler:           TextUnmarshalerTextString,
 		JSONUnmarshalerTranscoder: stubTranscoder{},
+		TypedArray:                TypedArrayBigEndian,
 	}
 	ov := reflect.ValueOf(opts1)
 	for i := range ov.NumField() {
